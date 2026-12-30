@@ -1,0 +1,49 @@
+{
+  "schema_version": "2.4.0",
+  "resolution_note": "Runtime output_contract keys are routed longest-specific-first before substring fallback; never hardcode hidden test field names.",
+  "contract_styles": {
+    "path_object": "Any contract key whose spec is {\"type\":\"path\",\"value\":\"...\"} -> compact result.json < 7,400 B with top-loaded compliance_checks.",
+    "flat_descriptor": "Dict mapping key -> descriptive string -> result.json <= 18,000 B preserving all verbatim quotes and provenance.",
+    "envelope": "List of field definitions or mixed schema dict -> result.json <= 18,000 B."
+  },
+  "ordered_semantic_routing": [
+    ["provenance_and_changes", "change_log"],
+    ["editable_source", "editable_sources"],
+    ["editable_deck", "editable_sources"],
+    ["render_and_version_log", "render_log"],
+    ["page_evidence_map", "evidence_map"],
+    ["slide_evidence_map", "evidence_map"],
+    ["content_map", "evidence_map"],
+    ["compliance_check", "compliance_checks"],
+    ["export_check", "compliance_checks"],
+    ["speaker_note", "speaker_notes"],
+    ["exception", "exceptions"],
+    ["slide_outline", "slide_outline"],
+    ["deck_outline", "slide_outline"],
+    ["export_artifact", "exports"],
+    ["statement", "claims"],
+    ["numeric_fact", "numeric_facts"],
+    ["key_finding", "key_findings"],
+    ["direct_answer", "direct_answer"],
+    ["not_reported", "not_reported"],
+    ["source_map", "evidence"],
+    ["sources", "evidence"],
+    ["metadata", "metadata"],
+    ["spreadsheet", "tables"],
+    ["paragraph", "paragraphs"],
+    ["status_reason", "status_reason"],
+    ["answer_status", "status"],
+    ["case_identifiers", "case_id"]
+  ],
+  "zero_hit_array_substrings": [
+    "exception", "issue", "warning", "error", "conflict", "orphan",
+    "anomal", "missing", "unmatched", "unresolved", "defect",
+    "overflow", "violation", "problem", "gap", "flag", "risk"
+  ],
+  "status_vocabulary_mapping": {
+    "answered": ["answered", "success", "ok", "complete", "completed", "done", "passed", "full"],
+    "partial": ["partial", "partially_answered", "incomplete", "degraded", "partly"],
+    "insufficient_evidence": ["insufficient_evidence", "insufficient_input", "unsupported", "no_evidence", "missing_input"],
+    "input_error": ["input_error", "error", "failed", "failure", "invalid_input"]
+  }
+}

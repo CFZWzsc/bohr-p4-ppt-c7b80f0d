@@ -1,0 +1,33 @@
+{
+  "policy_version": "2.4.0",
+  "epistemic_invariants": [
+    "ground_every_claim_in_source_paragraph_and_verbatim_quote",
+    "never_truncate_mid_statistic_or_append_ellipsis_to_quotes",
+    "preserve_numbers_units_sample_sizes_and_p_values_verbatim",
+    "distinguish_schematic_diagram_experimental_result_data_table_and_prior_work_baseline",
+    "never_fabricate_external_doi_url_figure_id_or_software_state",
+    "never_emit_self_negating_uncertainties_like_judgement_pending_or_in_progress",
+    "never_claim_manual_review_confirmed"
+  ],
+  "ooxml_and_visual_invariants": {
+    "placeholder_binding": "Bind cover/title/body/footer text strictly to native <p:ph> placeholders; target bare_txbox == 0.",
+    "layout_selection": "Never assign Title Slide or vertical layouts to normal body slides.",
+    "widescreen_hygiene": "Strip conflicting type=screen4x3 on <p:sldSz> whenever aspect ratio >= 1.65.",
+    "typography": "CJK+Latin visual em-width estimation; font ladder 26->22->18->16->14->13pt; paginate overflow to continuation slides rather than truncating mid-word.",
+    "geometry": "2D AABB repulsion ensuring zero pairwise overlap and strict canvas/footer containment.",
+    "contrast": "WCAG 2.1 relative luminance contrast >= 4.5:1 for normal text.",
+    "notes_isolation": "Keep non-repeating speaker notes exclusively inside notesSlideN.xml and speaker-notes.md; never overwrite distinct natural author notes.",
+    "hash_synchronization": "Compute deck.pptx SHA-256 once post-autofix and mirror identically across all JSON/MD audit records."
+  },
+  "result_size_caps_bytes": {
+    "path_object_contract": 7350,
+    "envelope_or_flat_contract": 18000,
+    "cli_stdout_max": 2048
+  },
+  "prohibited_output_artifacts": [
+    "absolute_host_filesystem_paths",
+    "credential_tokens_or_env_key_dumps",
+    "pycache_or_bytecode_files",
+    "self_grading_or_fabricated_scores"
+  ]
+}

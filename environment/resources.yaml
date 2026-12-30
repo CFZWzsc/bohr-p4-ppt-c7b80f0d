@@ -1,68 +1,73 @@
-# Resource entry point for the evaluator.
-# All paths are relative to the directory that contains SKILL.md.
+# Resource manifest for Academic Deck Foundry
+# All paths are relative to the package root containing SKILL.md.
 skill:
-  name: bohr-slides
-  version: 1.0.0
+  name: academic-deck-foundry
+  version: 2.4.0
   entry: SKILL.md
   license: MIT
 
 runtime:
   python: ">=3.10"
-  notes: "Standard library only. No third-party package is required: the bundled scripts parse PDF text layers with a dependency-free parser and fall back to reporting an honest status when no text layer exists."
-  optional_packages: []
+  notes: "Pure Python standard library suffices for all OOXML compilation, 3-layer template inspection, AABB geometry audit, SVG/PNG preview fallback, and contract serialization. Optional libraries are strictly guarded via try/except ImportError."
+  optional_packages:
+    - python-pptx
+    - PyMuPDF
+    - pypdf
+    - Pillow
 
 bundled:
   scripts:
-    - scripts/sk_entry.py
-    - scripts/sk_base.py
-    - scripts/topic.py
-    - scripts/artifacts.py
-    - scripts/pptxgen.py
-    - scripts/specialize.py
-    - scripts/sk_selftest.py
+    - scripts/foundry_cli.py
+    - scripts/deck_foundry/__init__.py
+    - scripts/deck_foundry/models.py
+    - scripts/deck_foundry/template_resolver.py
+    - scripts/deck_foundry/contract_ingestor.py
+    - scripts/deck_foundry/evidence_ledger.py
+    - scripts/deck_foundry/slide_builder.py
+    - scripts/deck_foundry/ooxml_geometry_auditor.py
+    - scripts/deck_foundry/preview_exporter.py
   assets:
-    - assets/result-schema.md
-    - assets/contract-aliases.json
-    - assets/policy.json
+    - assets/alias-registry.json
+    - assets/governance-policy.json
+    - assets/deliverable-schema.md
   references:
-    - references/evidence-discipline.md
-    - references/contract-handling.md
-    - references/two-phase-workflow.md
-    - references/failure-modes.md
-    - references/artifact-pipeline.md
+    - references/contract-resolution-spec.md
+    - references/evidence-and-quote-discipline.md
+    - references/ooxml-master-and-aabb-guide.md
+    - references/two-phase-execution-protocol.md
   examples:
-    - examples/demo-case
-    - examples/quickstart.md
+    - examples/solid_state_electrolyte_demo/case.json
+    - examples/solid_state_electrolyte_demo/task.md
+    - examples/solid_state_electrolyte_demo/manuscript.md
+    - examples/solid_state_electrolyte_demo/electrochem_data.csv
+    - examples/solid_state_electrolyte_demo/walkthrough.md
 
 io:
   input: /input
   work: /app/work
   output: /app/output
+  entry_script: scripts/foundry_cli.py
   required_output_files:
     - result.json
-  review_artefacts:
-    - run-review.md
   produced_artifacts:
     - result.json
-    - run-review.md
     - deck.pptx
+    - deck.pdf
+    - slides/slide-NN.svg
+    - slides/slide-NN.png
+    - previews/slide_NN.png
     - speaker-notes.md
     - slide-evidence-map.json
     - slide-export-checks.json
-    - slides/slide-NN.svg
-    - slides/slide-NN.png
-  entry_script: scripts/sk_entry.py
-  entry_url: skill://scripts/sk_entry.py
-  # 两阶段工作流：脚本取证 → 执行 Agent 判断 → 脚本校验合并。
-  # work_files 由脚本产出或读取，output_files 由执行 Agent 落盘。
+    - slide-evidence-report.md
+    - template-application.json
+    - run-review.md
+    - verify-report.json
   work_files:
+    - deck_brief.md
+    - evidence_ledger.txt
     - agent_tasks.json
-    - agent_judgement.json
-  workflow:
-    phases: 2
-    stage_1: scripts/sk_entry.py writes /app/output/result.json and /app/work/agent_tasks.json
-    stage_2: the executing agent writes /app/work/agent_judgement.json, then re-runs scripts/sk_entry.py
-    merge_gate: every evidence quote in the judgement file is verified verbatim against the material before it is accepted
+    - slide_plan.json
 
 constraints:
   text_files_max: 50

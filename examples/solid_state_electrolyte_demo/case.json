@@ -1,0 +1,23 @@
+{
+  "case_id": "demo-garnet-llzo-2026",
+  "domain": "solid_state_electrochemistry",
+  "audience": "Materials Research Society 12-minute oral session",
+  "duration_minutes": 12,
+  "min_slides": 5,
+  "max_slides": 8,
+  "task_instruction": "将同目录固态石榴石电解质合成论文整理为可编辑学术汇报 PPT，要求每页一个完整主张、严格区分示意图与实测数据、保留原数值与统计量，并产出完整页级证据映射与渲染检查。",
+  "output_contract": {
+    "case_id": "原样回填案例标识",
+    "status": "answered|partial|insufficient_evidence|input_error",
+    "slide_outline": "页级主张结构与要点清单",
+    "page_evidence_map": "逐页对应原文章节、图表编号与逐字引文",
+    "editable_source": "可编辑 PPTX 源文件记录与母版继承摘要",
+    "export_artifact": "SVG/PNG 预览与 PDF 导出状态记录",
+    "render_and_version_log": "版面几何、对比度、讲稿隔离与版本哈希日志",
+    "compliance_checks": "C01-C11 导出前合规自检与待人工确认清单",
+    "exceptions": "缺失项、环境边界或异常清单（零命中时保留空数组）"
+  },
+  "evaluation": {
+    "mode": "offline_synthetic_demo"
+  }
+}

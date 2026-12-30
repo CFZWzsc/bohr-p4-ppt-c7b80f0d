@@ -1,0 +1,4 @@
+Sample,Conductivity_25C_mS_cm,ASR_ohm_cm2,CCD_mA_cm2,Retention_500cyc_pct
+Untreated_LLZTO,0.96 +/- 0.05,428 +/- 24,0.55 +/- 0.08,68.2 +/- 2.7 (220 cyc)
+LLZTO_F_30min,1.42 +/- 0.06,29 +/- 4,1.85 +/- 0.11,93.8 +/- 0.9
+LLZTO_F_60min,1.35 +/- 0.07,118 +/- 15,1.12 +/- 0.09,84.1 +/- 1.8
