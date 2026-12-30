@@ -5,6 +5,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -42,7 +43,89 @@ class VisualPreviewExporter:
     """Renders layered SVGs and multi-tier PNG/PDF previews with non-blank pixel verification."""
 
     @staticmethod
-    def build_slide_svg(slide: dict[str, Any], total_slides: int) -> str:
+    def _proportional_col_widths(rows: list[list[str]], total_w: int, min_col_w: int = 72) -> list[int]:
+        ncols = max((len(r) for r in rows), default=1)
+        weights: list[int] = []
+        for ci in range(ncols):
+            mx = max((len(str(r[ci])) for r in rows if ci < len(r)), default=4)
+            weights.append(max(5, min(24, mx)))
+        wsum = float(sum(weights)) or 1.0
+        widths = [max(min_col_w, int(total_w * (w / wsum))) for w in weights]
+        # Scale gently to match total_w exactly without overflow
+        cur_sum = sum(widths)
+        if cur_sum > total_w and cur_sum > 0:
+            scale = total_w / float(cur_sum)
+            widths = [max(48, int(w * scale)) for w in widths]
+        diff = total_w - sum(widths)
+        if widths:
+            widths[0] = max(48, widths[0] + diff)
+        return widths
+
+    @staticmethod
+    def _wrap_text_px(draw: Any, text: str, font: Any, max_w: float, max_lines: int = 3) -> list[str]:
+        """Pixel-accurate word/underscore/CJK wrapper preventing ANY horizontal collision."""
+        raw = str(text or "").strip()
+        if not raw:
+            return [""]
+        # Split into breakable tokens keeping delimiters (_, -, spaces, punctuation) attached cleanly
+        tokens: list[str] = []
+        buf = ""
+        for ch in raw:
+            if ord(ch) > 0x2E80:
+                if buf:
+                    tokens.append(buf)
+                    buf = ""
+                tokens.append(ch)
+            elif ch in " _-/·,;:":
+                buf += ch
+                tokens.append(buf)
+                buf = ""
+            else:
+                buf += ch
+        if buf:
+            tokens.append(buf)
+
+        lines: list[str] = []
+        cur = ""
+        for tok in tokens:
+            trial = tok.lstrip() if not cur else (cur + tok)
+            if draw.textlength(trial.rstrip(), font=font) <= max_w:
+                cur = trial
+            else:
+                if cur.strip():
+                    lines.append(cur.strip())
+                    cur = tok.lstrip()
+                    # If single token exceeds max_w, break char-by-char so it NEVER crosses cell border
+                    while draw.textlength(cur.rstrip(), font=font) > max_w and len(cur) > 1:
+                        cut = len(cur) - 1
+                        while cut > 1 and draw.textlength(cur[:cut], font=font) > max_w:
+                            cut -= 1
+                        lines.append(cur[:cut].strip())
+                        cur = cur[cut:]
+                else:
+                    # Single token longer than max_w at start of line
+                    rem = tok.lstrip()
+                    while draw.textlength(rem.rstrip(), font=font) > max_w and len(rem) > 1:
+                        cut = len(rem) - 1
+                        while cut > 1 and draw.textlength(rem[:cut], font=font) > max_w:
+                            cut -= 1
+                        lines.append(rem[:cut].strip())
+                        rem = rem[cut:]
+                    cur = rem
+            if len(lines) >= max_lines:
+                break
+        if cur.strip() and len(lines) < max_lines:
+            lines.append(cur.strip())
+        elif len(lines) == max_lines and cur.strip():
+            # Fit gracefully inside final line without crossing border
+            last = lines[-1]
+            while len(last) > 2 and draw.textlength(last, font=font) > max_w:
+                last = last[:-1]
+            lines[-1] = last
+        return lines or [raw[:12]]
+
+    @classmethod
+    def build_slide_svg(cls, slide: dict[str, Any], total_slides: int) -> str:
         idx = int(slide.get("slide_number") or 1)
         role = str(slide.get("role") or "evidence")
         title = html.escape(
@@ -56,6 +139,12 @@ class VisualPreviewExporter:
         ex = slide.get("exhibit") if isinstance(slide.get("exhibit"), dict) else {}
         ex_badge = html.escape(f"{ex['exhibit_id']} ({ex.get('evidence_class', '')})") if ex.get("exhibit_id") else ""
 
+        table_rows = [r[:10] for r in (slide.get("table_rows") or [])[:10] if isinstance(r, list) and r]
+        chart_spec = slide.get("chart_spec") if isinstance(slide.get("chart_spec"), dict) else None
+        is_wide_tbl = bool(table_rows and max((len(r) for r in table_rows), default=0) >= 5)
+        has_right = bool((not is_wide_tbl) and (table_rows or (chart_spec and chart_spec.get("values"))))
+        bullet_char_cap = 50 if has_right else 96
+
         lines = [
             '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">',
             '  <g id="layer-bg">',
@@ -64,24 +153,65 @@ class VisualPreviewExporter:
             '    <line x1="64" y1="138" x2="1216" y2="138" stroke="#CBD5E1" stroke-width="2"/>',
             "  </g>",
             f'  <g id="layer-title" data-role="{html.escape(role)}">',
-            f'    <text x="64" y="88" font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="30" font-weight="700" fill="#0F172A">{title[:76]}</text>',
+            f'    <text x="64" y="88" font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#0F172A">{title[:76]}</text>',
             "  </g>",
             '  <g id="layer-content">',
         ]
-        y_pos = 200
-        for b in bullets[:6]:
-            safe_b = html.escape(b[:110])
+        y_pos = 186 if is_wide_tbl else 200
+        y_step = 44 if is_wide_tbl else 58
+        for b in bullets[: (3 if is_wide_tbl else 5)]:
+            safe_b = html.escape(b[:bullet_char_cap])
             lines.append(
                 f'    <text x="82" y="{y_pos}" data-source-paragraph="{html.escape(pids)}" '
-                f'font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" fill="#1E293B">• {safe_b}</text>'
+                f'font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="{17 if is_wide_tbl else 19}" fill="#1E293B">• {safe_b}</text>'
             )
-            y_pos += 58
-        if ex_badge:
+            y_pos += y_step
+        if table_rows:
+            ncols = max((len(r) for r in table_rows), default=1)
+            tx0, ty0, tw = (64, 344, 1152) if is_wide_tbl else (660, 178, 552)
+            rh = max(38, min(52, 250 // max(1, len(table_rows))))
+            col_ws = cls._proportional_col_widths(table_rows, tw, min_col_w=64)
+            f_sz = 12 if ncols >= 6 else 13
+            for ri, row in enumerate(table_rows):
+                fill_c = "#1D4ED8" if ri == 0 else ("#F1F5F9" if ri % 2 == 1 else "#FFFFFF")
+                txt_c = "#FFFFFF" if ri == 0 else "#0F172A"
+                ry = ty0 + ri * rh
+                cx_cur = tx0
+                for ci in range(ncols):
+                    cw = col_ws[ci]
+                    cell = str(row[ci]) if ci < len(row) else ""
+                    lines.append(f'    <rect x="{cx_cur}" y="{ry}" width="{cw}" height="{rh}" fill="{fill_c}" stroke="#CBD5E1" stroke-width="1"/>')
+                    max_ch = max(6, int((cw - 12) / (f_sz * 0.62)))
+                    lines.append(
+                        f'    <text x="{cx_cur + 6}" y="{ry + int(rh * 0.62)}" font-family="Arial, Microsoft YaHei, sans-serif" font-size="{f_sz}" fill="{txt_c}">{html.escape(cell[:max_ch])}</text>'
+                    )
+                    cx_cur += cw
+        elif chart_spec and chart_spec.get("values"):
+            cats = [str(c)[:18] for c in (chart_spec.get("categories") or [])[:6]]
+            vals = [float(v) for v in (chart_spec.get("values") or [])[: len(cats)]]
+            raws = [str(r)[:12] for r in (chart_spec.get("raw_labels") or [f"{v:g}" for v in vals])[: len(cats)]]
+            vmax = max([abs(v) for v in vals] + [1.0])
+            cx0, cy0, cw_box, ch_box = 664, 174, 548, 412
+            lines.append(f'    <rect x="{cx0}" y="{cy0}" width="{cw_box}" height="{ch_box}" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>')
             lines.append(
-                f'    <rect x="82" y="{min(560, y_pos + 12)}" width="520" height="44" rx="6" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.5"/>'
+                f'    <text x="{cx0 + 18}" y="{cy0 + 32}" font-family="Arial, Microsoft YaHei, sans-serif" font-size="16" font-weight="700" fill="#0F172A">{html.escape(str(chart_spec.get("title") or "")[:44])}</text>'
+            )
+            base_y = cy0 + ch_box - 64
+            slot_w = max(72, (cw_box - 56) // max(1, len(vals)))
+            for bi, (cat_lbl, vnum, rlbl) in enumerate(zip(cats, vals, raws)):
+                bh = max(12, int((abs(vnum) / vmax) * 230))
+                bx = cx0 + 28 + bi * slot_w + 14
+                bw = max(28, slot_w - 28)
+                bar_fill = "#0F766E" if bi == len(vals) - 1 else "#1D4ED8"
+                lines.append(f'    <rect x="{bx}" y="{base_y - bh}" width="{bw}" height="{bh}" fill="{bar_fill}"/>')
+                lines.append(f'    <text x="{bx + bw // 2}" y="{base_y - bh - 8}" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" fill="#0F172A">{html.escape(rlbl)}</text>')
+                lines.append(f'    <text x="{bx + bw // 2}" y="{base_y + 22}" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#334155">{html.escape(cat_lbl[:14])}</text>')
+        if ex_badge and not is_wide_tbl:
+            lines.append(
+                f'    <rect x="82" y="{min(572, y_pos + 10)}" width="520" height="42" rx="6" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.5"/>'
             )
             lines.append(
-                f'    <text x="98" y="{min(590, y_pos + 40)}" font-family="Arial, Microsoft YaHei, sans-serif" font-size="16" fill="#1E3A8A">Exhibit: {ex_badge}</text>'
+                f'    <text x="98" y="{min(598, y_pos + 36)}" font-family="Arial, Microsoft YaHei, sans-serif" font-size="15" fill="#1E3A8A">Exhibit: {ex_badge}</text>'
             )
         lines.extend([
             "  </g>",
@@ -103,7 +233,7 @@ class VisualPreviewExporter:
         """Pure-stdlib crisp raster preview (guaranteed non-blank pixel variance without third-party libs)."""
         # Build distinct visual bands: top accent banner, title rule, bullet blocks, optional exhibit panel, footer bar
         ex = slide.get("exhibit") if isinstance(slide.get("exhibit"), dict) else {}
-        has_panel = bool(ex.get("exhibit_id") or slide.get("table_rows"))
+        has_panel = bool(ex.get("exhibit_id") or slide.get("table_rows") or slide.get("chart_spec"))
         bullet_n = max(1, min(6, len(slide.get("bullets") or [1])))
 
         bg_row = b"\xff\xff\xff" * width
@@ -172,44 +302,181 @@ class VisualPreviewExporter:
         try:
             im = Image.new("RGB", (1280, 720), (255, 255, 255))
             draw = ImageDraw.Draw(im)
-            draw.rectangle([(0, 0), (1280, 14)], fill=(29, 78, 216))
-            draw.line([(64, 138), (1216, 138)], fill=(203, 213, 225), width=2)
-            draw.line([(64, 650), (1216, 650)], fill=(226, 232, 240), width=2)
 
-            font_title = ImageFont.load_default()
-            font_body = ImageFont.load_default()
-            for font_cand in (
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "C:/Windows/Fonts/msyh.ttc",
-                "C:/Windows/Fonts/arial.ttf",
-            ):
-                if os.path.isfile(font_cand):
-                    try:
-                        font_title = ImageFont.truetype(font_cand, 28)
-                        font_body = ImageFont.truetype(font_cand, 18)
-                        break
-                    except Exception:
-                        continue
+            def load_font(size: int) -> Any:
+                for font_cand in (
+                    "C:/Windows/Fonts/msyh.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "C:/Windows/Fonts/arial.ttf",
+                ):
+                    if os.path.isfile(font_cand):
+                        try:
+                            return ImageFont.truetype(font_cand, size)
+                        except Exception:
+                            continue
+                return ImageFont.load_default()
+
+            font_cover = load_font(32)
+            font_title = load_font(25)
+            font_body = load_font(17)
+            font_body_sm = load_font(15)
+            font_meta = load_font(14)
 
             idx = int(slide.get("slide_number") or 1)
-            title = str(slide.get("action_title") or f"Slide {idx}")
-            draw.text((64, 54), title[:68], fill=(15, 23, 42), font=font_title)
-
-            y = 178
-            for b in (slide.get("bullets") or [])[:5]:
-                draw.ellipse([(68, y + 6), (78, y + 16)], fill=(29, 78, 216))
-                draw.text((92, y), str(b)[:88], fill=(30, 41, 59), font=font_body)
-                y += 66
-
-            ex = slide.get("exhibit") if isinstance(slide.get("exhibit"), dict) else {}
-            if ex.get("exhibit_id"):
-                draw.rectangle([(68, 550), (620, 610)], fill=(239, 246, 255), outline=(29, 78, 216), width=2)
-                draw.text((84, 568), f"{ex['exhibit_id']} [{ex.get('evidence_class', '')}]", fill=(30, 58, 138), font=font_body)
-
+            role = str(slide.get("role") or "evidence").lower()
+            title = str(slide.get("action_title") or f"Slide {idx}") + (
+                f" {slide['title_suffix']}" if slide.get("title_suffix") else ""
+            )
             pv = slide.get("provenance") if isinstance(slide.get("provenance"), dict) else {}
             pids = ",".join(pv.get("paragraph_ids") or [])
-            draw.text((64, 672), f"source: {pids} | Slide {idx}/{total_slides}", fill=(71, 85, 105), font=font_body)
+            src_name = str(pv.get("source_id") or "")
+            ex = slide.get("exhibit") if isinstance(slide.get("exhibit"), dict) else {}
+
+            if role == "cover":
+                draw.rectangle([(0, 0), (1280, 128)], fill=(15, 23, 42))
+                draw.rectangle([(0, 128), (1280, 138)], fill=(29, 78, 216))
+                draw.text((64, 46), "ACADEMIC ORAL PRESENTATION", fill=(147, 197, 253), font=font_meta)
+                t_lines = cls._wrap_text_px(draw, title, font_cover, 1140, max_lines=3)
+                ty = 178
+                for tl in t_lines:
+                    draw.text((64, ty), tl, fill=(15, 23, 42), font=font_cover)
+                    ty += 46
+                sub = str(slide.get("subtitle") or "")
+                if sub:
+                    draw.rectangle([(64, ty + 14), (1216, ty + 58)], fill=(239, 246, 255), outline=(191, 219, 254), width=1)
+                    draw.text((82, ty + 26), sub[:96], fill=(30, 58, 138), font=font_body)
+                    ty += 82
+                draw.rectangle([(64, ty + 8), (1216, 616)], fill=(248, 250, 252), outline=(226, 232, 240), width=1)
+                cy = ty + 28
+                for b in (slide.get("bullets") or [])[:3]:
+                    b_lines = cls._wrap_text_px(draw, str(b), font_body, 1080, max_lines=2)
+                    draw.ellipse([(84, cy + 7), (94, cy + 17)], fill=(29, 78, 216))
+                    for bl in b_lines:
+                        if cy < 590:
+                            draw.text((108, cy), bl, fill=(30, 41, 59), font=font_body)
+                            cy += 28
+                    cy += 12
+                draw.line([(64, 650), (1216, 650)], fill=(226, 232, 240), width=2)
+                draw.text((64, 668), f"source: {pids} · {src_name} | Slide {idx}/{total_slides}", fill=(71, 85, 105), font=font_meta)
+                out_png.parent.mkdir(parents=True, exist_ok=True)
+                im.save(str(out_png), format="PNG")
+                return out_png.is_file() and out_png.stat().st_size > 200
+
+            # Body / evidence / table / chart / method / limitations / conclusion slides
+            draw.rectangle([(0, 0), (1280, 12)], fill=(29, 78, 216))
+            t_lines = cls._wrap_text_px(draw, title, font_title, 1140, max_lines=2)
+            ty = 28 if len(t_lines) >= 2 else 46
+            for tl in t_lines:
+                draw.text((64, ty), tl, fill=(15, 23, 42), font=font_title)
+                ty += 36
+            draw.line([(64, 128), (1216, 128)], fill=(203, 213, 225), width=2)
+            draw.line([(64, 650), (1216, 650)], fill=(226, 232, 240), width=2)
+
+            table_rows = [r[:10] for r in (slide.get("table_rows") or [])[:10] if isinstance(r, list) and r]
+            chart_spec = slide.get("chart_spec") if isinstance(slide.get("chart_spec"), dict) else None
+            has_chart = bool(chart_spec and len(chart_spec.get("categories") or []) >= 2 and len(chart_spec.get("values") or []) >= 2)
+            is_wide_tbl = bool(table_rows and max((len(r) for r in table_rows), default=0) >= 5)
+            has_right = bool((not is_wide_tbl) and (table_rows or has_chart))
+
+            # Draw wrapped bullets cleanly with pixel-accurate line breaks (ZERO overlap!)
+            b_font = font_body_sm if is_wide_tbl else font_body
+            b_max_w = 1100.0 if (is_wide_tbl or not has_right) else 544.0
+            b_max_y = 324 if is_wide_tbl else 556
+            y = 148
+            for b in (slide.get("bullets") or [])[: (3 if is_wide_tbl else 4)]:
+                wrapped = cls._wrap_text_px(draw, str(b), b_font, b_max_w, max_lines=(2 if is_wide_tbl else 3))
+                if y + len(wrapped) * (22 if is_wide_tbl else 26) > b_max_y:
+                    break
+                draw.ellipse([(68, y + 7), (76, y + 15)], fill=(29, 78, 216))
+                for wl in wrapped:
+                    draw.text((90, y), wl, fill=(30, 41, 59), font=b_font)
+                    y += 22 if is_wide_tbl else 26
+                y += 10 if is_wide_tbl else 16
+
+            # Draw full-width stacked table (100% CSV columns conserved, zero horizontal text collision!)
+            if table_rows:
+                ncols = max((len(r) for r in table_rows), default=1)
+                tx0, ty0, tw, max_th = (64, 340, 1152, 286) if is_wide_tbl else (654, 152, 562, 468)
+                col_ws = cls._proportional_col_widths(table_rows, tw, min_col_w=(82 if is_wide_tbl else 64))
+                tbl_sz = 11 if ncols >= 7 else (12 if ncols >= 5 else 13)
+                f_tbl = load_font(tbl_sz)
+                f_tbl_hdr = load_font(tbl_sz)
+                n_rows = len(table_rows)
+                rh = max(44, min(62, max_th // max(1, n_rows)))
+                if rh * n_rows > max_th:
+                    rh = max(36, max_th // max(1, n_rows))
+                for ri, row in enumerate(table_rows):
+                    bg_c = (23, 55, 94) if ri == 0 else ((241, 245, 249) if ri % 2 == 1 else (255, 255, 255))
+                    fg_c = (255, 255, 255) if ri == 0 else (15, 23, 42)
+                    ry = ty0 + ri * rh
+                    cx_cur = tx0
+                    for ci in range(ncols):
+                        cw = col_ws[ci]
+                        cell = str(row[ci]) if ci < len(row) else ""
+                        draw.rectangle([(cx_cur, ry), (cx_cur + cw, ry + rh)], fill=bg_c, outline=(203, 213, 225), width=1)
+                        c_font = f_tbl_hdr if ri == 0 else f_tbl
+                        c_lines = cls._wrap_text_px(draw, cell, c_font, max(24.0, cw - 12.0), max_lines=2)
+                        line_h = tbl_sz + 4
+                        block_h = len(c_lines) * line_h
+                        sy_cell = ry + max(3, (rh - block_h) // 2)
+                        for cl in c_lines:
+                            draw.text((cx_cur + 6, sy_cell), cl, fill=fg_c, font=c_font)
+                            sy_cell += line_h
+                        cx_cur += cw
+
+            # Draw zero-collision right-hand unit-homogeneous bar chart
+            elif has_chart and chart_spec is not None:
+                cats = [str(c) for c in (chart_spec.get("categories") or [])[:6]]
+                vals = [float(v) for v in (chart_spec.get("values") or [])[: len(cats)]]
+                raws = [str(r)[:12] for r in (chart_spec.get("raw_labels") or [f"{v:g}" for v in vals])[: len(cats)]]
+                vmax = max([abs(v) for v in vals] + [1.0])
+                cx0, cy0, cw_box, ch_box = 656, 152, 560, 472
+                draw.rectangle([(cx0, cy0), (cx0 + cw_box, cy0 + ch_box)], fill=(248, 250, 252), outline=(203, 213, 225), width=2)
+                f_ch_title = load_font(16)
+                f_ch_lbl = load_font(12)
+                f_ch_val = load_font(12)
+                c_title = str(chart_spec.get("title") or "Quantitative Comparison")
+                draw.text((cx0 + 18, cy0 + 14), c_title[:46], fill=(15, 23, 42), font=f_ch_title)
+
+                plot_top = cy0 + 62
+                base_y = cy0 + ch_box - 74
+                plot_h = max(120, base_y - plot_top)
+                # Subtle horizontal reference gridlines
+                for frac in (0.25, 0.5, 0.75, 1.0):
+                    gy = int(base_y - plot_h * frac)
+                    draw.line([(cx0 + 24, gy), (cx0 + cw_box - 20, gy)], fill=(226, 232, 240), width=1)
+                draw.line([(cx0 + 24, base_y), (cx0 + cw_box - 20, base_y)], fill=(100, 116, 139), width=2)
+
+                usable_w = cw_box - 48
+                slot_w = usable_w / float(max(1, len(vals)))
+                bar_w = max(28, min(72, int(slot_w * 0.56)))
+                for bi, (cat_lbl, vnum, rlbl) in enumerate(zip(cats, vals, raws)):
+                    slot_cx = int(cx0 + 24 + (bi + 0.5) * slot_w)
+                    bh = max(10, int((abs(vnum) / vmax) * (plot_h - 24)))
+                    bx0 = slot_cx - bar_w // 2
+                    bar_col = (15, 118, 110) if bi == len(vals) - 1 else (29, 78, 216)
+                    draw.rectangle([(bx0, base_y - bh), (bx0 + bar_w, base_y)], fill=bar_col)
+                    # Centered value label above bar
+                    vw = draw.textlength(rlbl, font=f_ch_val)
+                    draw.text((slot_cx - vw / 2.0, max(plot_top - 4, base_y - bh - 20)), rlbl, fill=(15, 23, 42), font=f_ch_val)
+                    # 2-line wrapped x-axis label strictly bounded to slot_w - 8 px (ZERO horizontal overlap!)
+                    x_lines = cls._wrap_text_px(draw, cat_lbl, f_ch_lbl, max(36.0, slot_w - 8.0), max_lines=2)
+                    xy = base_y + 8
+                    for xl in x_lines:
+                        lw = draw.textlength(xl, font=f_ch_lbl)
+                        draw.text((slot_cx - lw / 2.0, xy), xl, fill=(51, 65, 85), font=f_ch_lbl)
+                        xy += 16
+
+            if ex.get("exhibit_id") and not is_wide_tbl:
+                badge_w = 548 if has_right else 640
+                draw.rectangle([(64, 574), (64 + badge_w, 622)], fill=(239, 246, 255), outline=(29, 78, 216), width=2)
+                b_txt = f"{ex['exhibit_id']} [{ex.get('evidence_class', '')}]"
+                draw.text((80, 588), b_txt[:56], fill=(30, 58, 138), font=font_body_sm)
+
+            ex_foot = f" · {ex['exhibit_id']} [{ex.get('evidence_class', '')}]" if ex.get("exhibit_id") else ""
+            draw.text((64, 668), f"source: {pids} · {src_name}{ex_foot} | Slide {idx}/{total_slides}", fill=(71, 85, 105), font=font_meta)
             out_png.parent.mkdir(parents=True, exist_ok=True)
             im.save(str(out_png), format="PNG")
             return out_png.is_file() and out_png.stat().st_size > 200
@@ -418,8 +685,8 @@ class VisualPreviewExporter:
             }
         elif allow_fallback_pdf and not force_stdlib_only and cls._try_pillow_pdf_from_pngs(png_paths, pdf_path):
             pdf_export = {
-                "status": "exported",
-                "pdf_status": "exported",
+                "status": "preview_fallback",
+                "pdf_status": "preview_fallback",
                 "filename": pdf_rel,
                 "exists": True,
                 "bytes": pdf_path.stat().st_size,
@@ -427,7 +694,7 @@ class VisualPreviewExporter:
                 "converter": "pillow_preview_pdf_fallback",
                 "is_vector": False,
                 "libreoffice_available": False,
-                "attempts": [*attempts, "generated preview PDF from rendered PNG frames because LibreOffice was unavailable"],
+                "attempts": [*attempts, "generated rasterized preview_fallback PDF from rendered PNG frames because LibreOffice was unavailable"],
             }
         else:
             if pdf_path.is_file():
@@ -527,7 +794,7 @@ class CompanionArtifactWriter:
                 "has_notes": bool(str(sl.get("speaker_notes") or "").strip()),
             })
         payload = {
-            "artifact_version": "2.4.0",
+            "artifact_version": "3.0.0",
             "case_id": case.get("case_id", ""),
             "deck_file": pptx_rec,
             "page_count": len(pages_out),
@@ -545,9 +812,11 @@ class CompanionArtifactWriter:
         audit_report: dict[str, Any],
         pptx_rec: dict[str, Any],
         anomalies: list[str],
+        *,
+        overwrite: bool = False,
     ) -> None:
-        # Preserve substantive agent-authored Markdown report if already written (>240 bytes)
-        if path.is_file() and path.stat().st_size > 240:
+        # Preserve substantive agent-authored Markdown report if already written (>240 bytes) unless refreshing after overlay
+        if (not overwrite) and path.is_file() and path.stat().st_size > 240:
             return
         inh = audit_report.get("ooxml_inheritance") or {}
         rend = audit_report.get("render_verification") or {}
@@ -566,8 +835,8 @@ class CompanionArtifactWriter:
             pv = s.get("provenance") if isinstance(s.get("provenance"), dict) else {}
             ex = s.get("exhibit") if isinstance(s.get("exhibit"), dict) else {}
             ex_txt = f"{ex.get('exhibit_id', '-')} ({ex.get('evidence_class', '-')})" if ex.get("exhibit_id") else "-"
-            q = str(pv.get("source_quote") or "").replace("|", "/").replace("\n", " ")[:140]
-            t = str(s.get("action_title") or "").replace("|", "/")[:52]
+            q = str(pv.get("source_quote") or "").replace("|", "/").replace("\n", " ").strip()
+            t = str(s.get("action_title") or "").replace("|", "/").strip()
             lines.append(f"| {s['slide_number']} | {t} | {ex_txt} | {pv.get('section', '')} {pv.get('paragraph_ids', [])} | {q} |")
         lines.extend([
             "",
@@ -575,9 +844,64 @@ class CompanionArtifactWriter:
             f"- 可编辑文件：`{pptx_rec['path']}` (`bytes={pptx_rec['bytes']}`, `sha256={pptx_rec['sha256']}`)",
             f"- 母版继承：`inherited={inh.get('template_inherited')}` (`ph_bound={inh.get('placeholder_bound_shapes')}`, `bare_txbox={inh.get('bare_textbox_shapes')}`)",
             f"- WCAG 最低对比度：`{(audit_report.get('wcag_contrast') or {}).get('min_contrast_ratio')}:1`",
-            f"- 渲染引擎：`{rend.get('renderer')}` (`libreoffice_available={rend.get('libreoffice_available')}`)",
+            f"- 渲染引擎：`{rend.get('renderer')}` (`libreoffice_available={rend.get('libreoffice_available')}`, `pdf_status={(rend.get('pdf_export') or {}).get('status')}`)",
             f"- 异常披露：`{anomalies or []}`",
+            "",
+            "## 4. 数值、单位、样本量与边界核对表",
+            "",
+            "| 核对维度 | 页码与段落锚点 | 原始精确表述 / 边界状态 |",
+            "|---|---|---|",
         ])
+
+        stat_rx = re.compile(
+            r"\bn\s*=\s*\d+\b|\bp\s*[<=>]\s*0?\.\d+(?:\s+vs\.?\s+[A-Za-z0-9\-]+(?:\s+[A-Za-z0-9\-]+)?)?",
+            re.IGNORECASE,
+        )
+        seen_stat_rows: set[str] = set()
+        for s in slides:
+            pv = s.get("provenance") if isinstance(s.get("provenance"), dict) else {}
+            pids = ", ".join(pv.get("paragraph_ids") or [])
+            q_raw = str(pv.get("source_quote") or "")
+            hits = [re.sub(r"\s+", " ", h).strip() for h in stat_rx.findall(q_raw)]
+            if hits:
+                sig = f"S{s['slide_number']}:{';'.join(dict.fromkeys(hits))}"
+                if sig not in seen_stat_rows:
+                    seen_stat_rows.add(sig)
+                    lines.append(f"| 样本量与显著性限定 | Slide {s['slide_number']} ({pids}) | {'；'.join(dict.fromkeys(hits))} |")
+            if str(s.get("role") or "") == "limitations":
+                lim_b = "；".join(str(b).replace("|", "/") for b in (s.get("bullets") or [])[:2])
+                lines.append(f"| 已验证与未评估边界 | Slide {s['slide_number']} ({pids}) | {lim_b} |")
+
+        tbl_slides = [s for s in slides if s.get("table_rows")]
+        na_flags = {"not_reported", "not_tested", "n/a", "na"}
+        for ts in tbl_slides:
+            rows = ts["table_rows"]
+            if len(rows) >= 2:
+                hdr = rows[0]
+                for dr in rows[1:]:
+                    grp = str(dr[0]).replace("|", "/") if dr else ""
+                    missing_cells = [
+                        f"{hdr[ci]}={dr[ci]}"
+                        for ci in range(1, min(len(hdr), len(dr)))
+                        if str(dr[ci]).strip().lower() in na_flags
+                    ]
+                    if missing_cells:
+                        lines.append(
+                            f"| 缺失/未测边界留白 | Slide {ts['slide_number']} ({grp}) | {'；'.join(missing_cells)}（忠实保留不做外推） |"
+                        )
+
+        if tbl_slides:
+            lines.extend(["", "### 原始定量数据表 100% 无舍入核对", ""])
+            for ts in tbl_slides:
+                rows = ts["table_rows"]
+                if len(rows) >= 2:
+                    lines.append(f"#### Slide {ts['slide_number']} ({(ts.get('exhibit') or {}).get('exhibit_id', 'Table 1')})")
+                    lines.append("")
+                    lines.append("| " + " | ".join(str(c).replace("|", "/") for c in rows[0]) + " |")
+                    lines.append("| " + " | ".join("---" for _ in rows[0]) + " |")
+                    for dr in rows[1:]:
+                        lines.append("| " + " | ".join(str(c).replace("|", "/") for c in dr) + " |")
+                    lines.append("")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
@@ -594,6 +918,7 @@ class CompanionArtifactWriter:
         case: dict[str, Any],
         targets: dict[str, str],
         anomalies: list[str],
+        refresh_report: bool = True,
     ) -> dict[str, Any]:
         """Compute final deck.pptx SHA-256 ONCE and sync bit-for-bit across all companion JSON/MD logs."""
         pptx_rec = file_record(pptx_rel, pptx_path, "pptx", "editable presentation source")
@@ -617,7 +942,9 @@ class CompanionArtifactWriter:
         checks_path.write_text(json.dumps(audit_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
         rep_path = out_dir / targets["evidence_report"].lstrip("/")
-        CompanionArtifactWriter.ensure_markdown_report(rep_path, case, slides, audit_report, pptx_rec, anomalies)
+        CompanionArtifactWriter.ensure_markdown_report(
+            rep_path, case, slides, audit_report, pptx_rec, anomalies, overwrite=refresh_report
+        )
 
         # Write concise human-readable run-review.md with identical SHA-256 hashes
         review_lines = [

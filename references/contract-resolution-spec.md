@@ -4,7 +4,7 @@
 
 评测执行时，`/input/case.json` 中的 `output_contract` 是唯一权威，可能以三种形态呈现：
 
-1. **路径对象型（`path_object`）**：至少一个字段声明为 `{"type": "path", "value": "deck.pptx"}` 等相对路径对象。序列化器将 `case_id`、`status`、`compliance_checks` 与全部契约键前置到根级，结果文件严格压控在 `< 7,400 B`（`7,350 B` 硬帽），并确保对应相对路径下的真实产物已落盘。
+1. **路径对象型（`path_object`）**：至少一个字段声明为 `{"type": "path", "value": "deck.pptx"}` 等相对路径对象。序列化器将 `case_id`、`status`、`compliance_checks` 与全部契约键及锚点根键置于根级，结果文件严格压控在 `<= 14,500 B`（杜绝词中或数中截断），并确保对应相对路径下的真实产物已落盘。
 2. **扁平描述型（`flat_descriptor`）**：键值映射为自然语言字段说明，如 `{"slide_outline": "...", "page_evidence_map": "..."}`。序列化器严格控制在 `<= 18,000 B`，完整保留逐页结构与逐字短引。
 3. **清单信封型（`envelope`）**：字段列表 `[{"name": "...", "description": "..."}]` 或混合字典结构，同样压控在 `<= 18,000 B`。
 

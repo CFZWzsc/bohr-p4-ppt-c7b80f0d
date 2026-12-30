@@ -270,6 +270,26 @@ class ExhibitAnchor:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ChartSeriesSpec:
+    title: str
+    unit: str
+    series_name: str
+    categories: tuple[str, ...]
+    values: tuple[float, ...]
+    raw_labels: tuple[str, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "unit": self.unit,
+            "series_name": self.series_name,
+            "categories": list(self.categories),
+            "values": list(self.values),
+            "raw_labels": list(self.raw_labels),
+        }
+
+
 @dataclass(slots=True)
 class SlideBlueprintItem:
     slide_number: int
@@ -278,6 +298,7 @@ class SlideBlueprintItem:
     subtitle: str = ""
     bullets: list[str] = field(default_factory=list)
     table_rows: list[list[str]] = field(default_factory=list)
+    chart_spec: dict[str, Any] | None = None
     exhibit_id: str = ""
     evidence_class: str = ""
     image_file: str = ""
@@ -311,6 +332,7 @@ class SlideBlueprintItem:
             "subtitle": self.subtitle,
             "bullets": list(self.bullets),
             "table_rows": [list(r) for r in self.table_rows],
+            "chart_spec": dict(self.chart_spec) if isinstance(self.chart_spec, dict) else None,
             "exhibit": exhibit_obj,
             "speaker_notes": self.speaker_notes,
             "title_suffix": self.title_suffix,

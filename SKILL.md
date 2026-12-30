@@ -1,130 +1,86 @@
 ---
 name: academic-deck-foundry
-description: 将科研论文、实验数据表与可选机构演示模板重构为主线连贯、页级主张清晰、逐字证据可追溯且原生继承母版占位符的可编辑学术 PPT；同步输出可编辑演示文稿、分层矢量源、多级渲染预览、分离讲稿、页级映射报告与紧凑结构化 result.json。
+description: 将科研论文（PDF/Markdown/LaTeX）、定量数据表与可选机构模板在首轮确定性重构为原生继承母版占位符、含全列无舍入原生表格与同量纲原生图表、页级逐字证据可追溯的可编辑学术汇报 PPT，并同步交付渲染预览、分离讲稿、合规审计与完整紧凑 result.json。
 ---
 
-# Academic Deck Foundry — 科研论文转学术汇报演示工坊
+# Academic Deck Foundry — 首轮确定性科研演示工坊
 
-面向“科研论文转学术演示文稿”场景，负责把连续学术文本重写为受听众、汇报时长、页数上限与模板版式共同约束的离散页级演示产物。工作流聚焦叙事主线重构、页级主张与四类图表精准绑定、原生 PresentationML 母版占位符继承、AABB 几何防重叠及全链路哈希可复核交付；不承担独立论文精读润色或科研绘图美化任务。
+本 Skill 面向“科研论文转学术汇报 PPT”任务，采用 **Turn-1 单命令全量确定性交付 + 可选微型补丁合入（严格 `<= 5` 回合收敛）** 架构，适配 64 次请求 / 900 秒 / 16,384 tokens 思维预算，保障严格规范叙事主线、全列 CSV 无损保留、母版原生继承与跨文件 SHA-256 比特一致。
 
-## 一、运行时契约权威与多别名路由
+## 一、快速四回合确定性闭环（严格 `<= 5` 回合收敛）
 
-运行时 `/input/case.json` 中的 `output_contract` 为字段名、结构与状态词表的唯一权威，严禁凭记忆硬编码字段：
+> **铁律防空转与自然收敛**：Shell 工具仅用于调用 `foundry_cli.py`（`run-all`、`finalize --autofix`、`verify`）；**严禁读取、搜索或 `grep` `/skills/weekly-skill/scripts/*.py` 与 `SUBMISSION.md`**，**严禁**执行 `ls`/`cat`/`find`/`python3 -c` 探查目录、编写任何契约未要求的额外 `.md` 文件或手写冗长 `slide_plan.json`。Turn 1 `run-all` 即已产出完整、通过 `C01`–`C11` 核验的正式交付物与 `/app/output/result.json`；若无需微调可直接结束并回复精炼总结，无需多余回合。
 
-- **三形态自适应与体积分层**：
-  1. `path_object` 契约（字段为 `{"type": "path", "value": "..."}`）：将 `case_id`、`status`、`compliance_checks` 与全部契约键前置到 `result.json` 根级，总长严格压控在 `< 7,400 B`（`7,350 B` 硬帽），同时确保各相对路径交付物真实落盘。
-  2. `flat_descriptor` / `envelope` 契约（字符串描述字典或字段定义列表）：全部契约键平铺于根级，严格控制在 `<= 18,000 B`，无损保护逐字引文与路径。
-- **高优先级语义映射（具体优先，杜绝误分类）**：
-
-| 契约键名特征 | 语义归属 | 关键防错配约束 |
-|---|---|---|
-| `provenance_and_changes` / `render_and_version_log` | 变更与渲染日志 | 早于泛化 `provenance` 命中，写入 SHA-256 与几何/渲染指标 |
-| `editable_source` / `editable_deck` / `pptx` | 可编辑演示源文件 | 早于泛化 `source` 命中，记录 `.pptx` 路径、字节数与母版继承 |
-| `page_evidence_map` / `slide_evidence_map` / `content_map` | 页级证据映射 | 每页指向段落锚点、真实图/表号与原文连续逐字 `quote` |
-| `compliance_check` / `export_check` | 导出前合规自检 | 承载 `C01`–`C11` 自动核验项及 `pending_human_review` 清单 |
-| `statement` / `metadata` / `spreadsheet` / `paragraph` | 论断 / 元信息 / 表格 / 段落 | 分别早于 `state` / `data` / `read` / `graph` 命中 |
-| `exception` / `issue` / `warning` / `conflict` / `unresolved` | 异常与不确定项 | **零命中空数组保护**：健康案例无异常时 `[]` 合法，绝不误降级 |
-
-- **可核验状态词表**：正常可读材料且契约齐全时输出契约对应的正向状态（默认 `answered`，若契约枚举 `ok|partial|failed|unsupported` 或 `success|partial|error` 则自动映射为 `ok` / `success`）；仅在存在真实阻塞缺口、无可读文本层或 `case.json` 损坏时诚实写 `partial` / `insufficient_evidence` / `input_error`。严禁手动篡改状态、严禁出现 `judgement_pending` 或 `in_progress`。
-- **执行预算**：64 次模型请求 / 900 秒 / 单次响应 16,384 tokens。阶段 1 先落保底契约骨架与哈希标记，确保单案例异常绝不拖垮整轮评测。
-
-## 二、两阶段防空转闭环协议（目标 6 回合收敛）
-
-> **铁律防空转**：Shell 工具**仅限**执行阶段 1 取证、阶段 2 构筑终审及可选只读复核；**严禁**执行 `ls` / `cat` / `grep` / `find` / `head` / `python3 -c` 探查目录或窥探像素，**严禁**读取 `scripts/` 源码或自写临时检查脚本，**严禁**在同一回合内并行写出两个大文件（防止突破 16K token 响应上限）。
-
-### 阶段 1 · 一键取证、模板三层剖析与建账（Turn 1）
+### Turn 1 · 单命令全量构建与落盘（`run-all`，100% 独立完整）
 ```bash
 PY=$(command -v python3 || command -v python)
-$PY -B /skills/weekly-skill/scripts/foundry_cli.py --input /input --work /app/work --out /app/output
+$PY -B /skills/weekly-skill/scripts/foundry_cli.py run-all --input /input --work /app/work --out /app/output
 ```
-命令自动扫描 `/input` 下的论文（PDF/Markdown/LaTeX/TXT）、数据表（CSV/TSV/JSON）、图片及可选 `.pptx`/`.potx` 模板，写出：
-- `/app/work/deck_brief.md`：紧凑简报，已完整内嵌 `output_contract`、版式占位符几何、四类图表清单、定量锚点及蓝图字段规范；
-- `/app/work/evidence_ledger.txt`：带 `[P001 | 文件名 p.N | 章节]` 编号的逐字原文语料台账；
-- `/app/work/agent_tasks.json` 与保底 `/app/output/result.json`（含 PDF 输入时同步生成 `document-structure.json`、`gain-report.json` 与 `gain-report.md`）。
+- **四形态输入自动发现**：无缝识别 `/input/case.json`、`/input/input.json`、`environment/cases/C01/input.json`（含无 `case.json` 的 `task.md`+图文素材）以及显式 `--case <path>`。
+- **首轮即完整交付全套正式产物**：
+  1. 解析 PDF/Markdown/LaTeX 章节与 CSV/TSV/Markdown 全量表格，严格遵循 `cover → problem → method → experimental_results → data_table → ablation → limitations → conclusion` 规范主线（`6–8` 页），中文任务首轮即全中文撰写主张标题、要点与分场景讲稿；
+  2. 编译原生继承 `<p:ph>` 占位符的 `/app/output/deck.pptx`（`bare_txbox == 0`、`screen16x9`、宽表全幅堆叠完整保留 100% CSV 列、同量纲 `<c:chart>` 严禁混入 `schematic_diagram`、2D AABB 零重叠、WCAG `>= 4.5:1`）；
+  3. 同步导出 `/app/output/deck.pdf`（无 LibreOffice 时走 Pillow 回退并诚实标为 `preview_fallback`）、`slides/slide-NN.svg`、`slides/slide-NN.png`、`previews/slide_NN.png`、`speaker-notes.md`、`slide-evidence-map.json`、`slide-export-checks.json`、`slide-evidence-report.md`（含全量 CSV 核对表）、`template-application.json` 与 `run-review.md`，全文件同步同一 64 位 SHA-256；
+  4. 首轮即写出完整压缩版 `/app/output/result.json`（`path_object <= 14,500 B`，`flat_descriptor`/`envelope <= 18,000 B`，正向状态 `answered`/`ok`/`success`，覆盖全部契约根键及 `deck_title`/`audience`/`duration_minutes`/`language`/`slide_count` 等完整锚点根键）；
+  5. 写出精炼简报 `/app/work/brief.md`（硬限 `<= 4,500 B`，含各章节事实锚点与首轮页纲）与 `/app/work/evidence_ledger.txt`。
+- **扫描件补录**：若首轮提示 PDF 无可读文本层，先用平台 `pdf-text-tool`/`ocr-tool` 写入 `/app/work/material_text.txt` 再重跑本命令。
 
-> **无文本层 PDF 补录**：若阶段 1 返回 `insufficient_evidence` 或 `anomalies` 提示 PDF 为扫描件，立即用平台 `pdf-text-tool` / `pdf-render-tool` / `ocr-tool` 读取真实原文，写入 `/app/work/material_text.txt`（多文件用 `=== 文件名 ===` 分段）或 `/app/work/extracted/<原文件名>.txt`，再重跑阶段 1 命令。
+### Turn 2 · 速览首轮简报
+调用 `read_file` 读取 `/app/work/brief.md`（`<= 4.5 KB`，需核对原文细节时可按需补读 `/app/work/evidence_ledger.txt`），审阅首轮主张链、图/表绑定与 `C01`–`C11` 状态。
 
-### 精读与顺序单文件写入（Turns 2–5）
-- **Turn 2（单轮并行读全）**：并行读取 `/app/work/deck_brief.md`、`/app/work/evidence_ledger.txt` 与 `/input/case.json`（上下文缺完整任务卡时补读 `/input/task.md`）。
-- **Turn 3（单写 #1：`/app/work/slide_plan.json`）**：按听众与页数约束重构“封面 → 痛点空白 → 核心方法 → 实测证据 → 消融局限 → 结论展望”主线（兼容旧式 `agent_judgement.json`）：
+### Turn 3 · 可选微型润色补丁（`/app/work/agent_overlay.json`，硬限 `<= 2,500 B`）
+首轮产物已完整达标；仅当需微调封面（`slide_no: 1`）或正文页标题、要点、讲稿及已核验 `paragraph_ids`/`exhibit_id`/`evidence_class` 时，单次 `write_file` 写出紧凑 `/app/work/agent_overlay.json`（`<= 2,500 B`）。**严禁引入原文未明示的因果或绝对化断言**（如“排除形貌影响”“120h无衰减”“完全无副反应”），所有定量表述须严格忠实于论文原句与数据表：
 ```json
 {
-  "case_id": "原样case_id", "deck_title": "总标题", "output_pptx_name": "deck.pptx",
-  "ghost_deck_arc": ["第1页完整主张句", "第2页完整主张句"],
-  "slides": [{
-    "slide_number": 2, "role": "problem|method|evidence|ablation|limitations|conclusion",
-    "action_title": "完整一句核心主张（<=48字，非‘方法/结果’主题词）",
-    "bullets": ["<=4条精炼短语，数值单位与原文一致"],
-    "table_rows": [["列1", "列2"]],
-    "exhibit": {"exhibit_id": "Figure 2", "evidence_class": "schematic_diagram|experimental_result|data_table|prior_work_baseline", "image_file": "", "caption_summary": "..."},
-    "speaker_notes": "自然过渡、强调重点与Q&A备证（严禁复读正文要点）",
-    "provenance": {"section": "...", "pages": [2], "paragraph_ids": ["P004"], "cited_exhibits": ["Figure 2"], "source_id": "paper.pdf", "source_quote": "摘自evidence_ledger.txt的连续逐字原文"}
-  }]
+  "summary": "一句凝练中文总结（保留原数值与单位）",
+  "slides": [
+    {"slide_no": 1, "title": "精炼中文封面主标题", "subtitle": "听众 · 时长"},
+    {"slide_no": 2, "title": "完整一句主张标题（<=44字）", "bullets": ["<=4条精炼短语"], "speaker_notes": "非复读过渡与Q&A备证"}
+  ]
 }
 ```
-- **Turn 4（单写 #2：中文页级证据映射报告）**：写入契约指定 Markdown 路径（默认 `/app/output/slide-evidence-report.md`），与 `slide_plan.json` 逐页对齐，列明 Ghost Deck 论证链、图表分类、原文锚点与局限边界。
-- **Turn 5（单写 #3：`/app/output/result.json`）**：直接写出紧凑最终结构化结果（无需先读阶段 1 保底文件）；引擎依靠 `.phase1_result_sha` 识别并完整保留你编写的内容键。
+若首轮产物已充分贴合要求，可直接跳过 Turn 3–4 并**立即结束任务回复精炼总结**，或跳过 Turn 3 执行 Turn 4 终审。
 
-### 阶段 2 · 原生母版构筑、AABB 审计、哈希同步与终审（Turn 6）
+### Turn 4 · 无损合入、重渲染、哈希同步与终审（`finalize --autofix`）
 ```bash
 PY=$(command -v python3 || command -v python)
-$PY -B /skills/weekly-skill/scripts/foundry_cli.py --input /input --work /app/work --out /app/output --autofix
+$PY -B /skills/weekly-skill/scripts/foundry_cli.py finalize --input /input --work /app/work --out /app/output --autofix
 ```
-基于 `/app/work/slide_plan.json` 编译原生继承母版占位符的 `.pptx`，完成多级 SVG/PNG/PDF 导出、`C01`–`C11` 读回审计、全链路 SHA-256 比特同步、轻微漂移引文回正及字节上限压紧。只要 stdout（`<= 2 KB`）返回 `"ok": true` 且 `"stop_recommended": true`，**立即停止一切工具调用**，输出简洁中文总结。需要只读复查时可运行 `--verify` 生成 `/app/output/verify-report.json`。
+- **有效补丁合入**：无损合并 `/app/work/agent_overlay.json`（保留首轮完整逐字句引文、全列原生表格与图表；严禁为 `schematic_diagram` 叠加柱状图），重编译、重审并比特同步 SHA-256 与 `/app/output/result.json`。
+- **零损兜底与立即自然收束**：若补丁缺失、为空或因截断损坏，完整保留 Turn 1 全部正式产物与 `result.json`（`rc=0`）；一旦终端输出 `"ok": true`、`"stop_recommended": true` 及 `"next_action": "STOP_AND_REPLY_CONCISELY"`，**立即停止一切工具调用**（严禁追加 `verify` 或写额外 `.md`），直接向用户输出简洁中文交付总结。
 
-## 三、叙事证据与 OOXML 几何硬闸门
+## 二、契约权威、学术证据与 OOXML 几何硬闸门
 
-1. **主张标题与 Ghost Deck 闭环**：每页标题必须是完整断言句；仅按顺序通读各页标题即可讲清论文研究动机、方法创新、定量证据与适用边界，禁止把摘要或正文按段落顺序机械搬运。
-2. **四类图表零错配**：存在真实图/表时必须绑定精确 `exhibit_id`（严禁默认填 `"Text"`）；严格区分 `schematic_diagram`、`experimental_result`、`data_table` 与 `prior_work_baseline`，禁止把流程示意图充当实测结果或捏造不存在图号；正文中正常提及论文内已有 `Figure N`/`Table M` 不触发误报。
-3. **完整逐字引文与数值守恒**：显式 `quote` / `source_quote` 须为原文连续子串，绝不追加省略号、绝不在统计尾（如 `p = 0.0003`、`92.4 ± 0.8%`、`n = 6`）中间截断；所有数值、单位、样本量与误差按词边界严格核对，不四舍五入。
-4. **三层母版占位符继承（`bare_txbox == 0`）**：读回输入 `.pptx`/`.potx` 的 `slide -> slideLayout -> slideMaster` `<a:xfrm>` 与主题 `clrScheme`/`fontScheme`，封面与正文按语义选版式（正文绝不落入 `Title Slide` 或竖排版式），全部文本绑定原生 `<p:ph>` 占位符；16:9 画布自动清除残留 `screen4x3`；`.potx` 自动转为 `presentation.main+xml`；结构破损时才回退内置母版并在 `template-application.json` 如实记录 `inherited: false` 与 `fallback_reason`。
-5. **中英视觉宽排版、AABB 防重叠与 WCAG 2.1**：字号沿 `26 -> 22 -> 18 -> 16 -> 14 -> 13 pt` 阶梯适配，超容或要点超 4 条自动拆出续页 `〔续 k/m〕`（绝不硬截断词句）；2D AABB 排斥求解保证零重叠零越界；强制前景/背景对比度 `>= 4.5:1`；论文图按 `contain` 锁定纵横比嵌入。
-6. **讲稿隔离与自然讲稿保护**：备注只写进 `notesSlideN.xml` 与 `speaker-notes.md`，绝不混入幻灯片正文，且保留作者撰写的优质非复读讲稿不被样板覆盖。
-7. **多级渲染与终审哈希同步**：始终产出 4 层 `slides/slide-NN.svg`；PNG/PDF 按 **LibreOffice+PyMuPDF/pdftoppm → Pillow XML 渲染与 PDF 预览回退 → 纯标准库 zlib PNG** 依次降级，逐页核验非空白像素方差；无 LibreOffice 时启用 Pillow 预览 PDF 回退并诚实标明 `converter="pillow_preview_pdf_fallback"` 与 `is_vector=false`，`manual_confirmation.status` 恒为 `pending_human_review`；最终 `deck.pptx` 的 `sha256` 在全部伴生 JSON/MD 与 `result.json` 中比特级一致。
+1. **动态契约与零词中截断**：以运行时 `output_contract` 为字段名、类型（`path`/`string`/`array`/`object`）与状态词表唯一权威；`path_object <= 14,500 B`、`flat_descriptor`/`envelope <= 18,000 B`，压紧时优先移除冗余辅助字段，绝不词中或数中截断 `summary`、`status_reason`、要点与引文；健康案例下 `exceptions` 恒保留 `[]` 零误降级。
+2. **四类图表隔离与 100% 表格守恒**：精准区分 `schematic_diagram`、`prior_work_baseline`、`experimental_result`、`data_table`；**严禁在 `schematic_diagram` 或 `method` 页嵌入定量 `<c:chart>`**，严格隔离文献基线与本文实测；原生 `<a:tbl>` 与预览宽表 100% 保留全部 CSV 列与未舍入原值，同量纲 `<c:chart>` 采用规范人类可读单位标题（零原始蛇形列名）。
+3. **三层母版继承与零碰撞视觉排版**：解析 `.pptx`/`.potx` 三层 `<a:xfrm>` 与主题方案，绑定原生 `<p:ph>`（`bare_txbox == 0`），自动转换 `.potx` 并剥离 16:9 下残留 `screen4x3`；`>= 5` 列宽表自动采用全幅堆叠版式配自适应字号与像素级折行，2D AABB 排斥确保零重叠零越界，WCAG 2.1 `>= 4.5:1`，讲稿物理隔离于 `notesSlideN.xml` 与 `speaker-notes.md`。
+4. **诚实渲染与三态安全**：无 LibreOffice 时 `deck.pdf` 如实标 `preview_fallback` 并在 `uncertainties` 披露渲染器边界（`exceptions` 仍为 `[]`），`manual_confirmation.status` 恒为 `pending_human_review`；缺失、空 `{}`、损坏 JSON 或破损 PDF 均以 `rc=0` 输出零宿主机路径泄漏的诚实 `result.json`。
 
-## 四、异常边界与三态安全处置
+## 三、异常处置、自动化核验（`C01`–`C11`）与交付物清单
 
-| 异常情形 | 确定性退路 |
+| 边界情境 | 确定性处置 |
 |---|---|
-| 扫描件或无文本层 PDF | 借助平台 OCR/渲染工具写入 `/app/work/material_text.txt` 重跑；仍无可读文本则诚实标 `insufficient_evidence` |
-| 位图曲线或图片公式 | 仅引用原图编号、页码与正文已披露数值，读不出的点登记 `exceptions`，不重绘、不猜数 |
-| 多源数值冲突或未报告 | 并列双方逐字引文登记 `source_conflict`；未报告项标 `not_reported`，不填 0、不取平均 |
-| 模板占位符不足或损坏 | 保持原母版不覆盖或回退内置合法母版，在 `template-application.json` 如实留痕 |
-| 缺少第三方库或 LibreOffice | 所有可选导入均经 `try/except ImportError` 保护；纯标准库完成全流程并如实标注渲染器 |
-| 输入缺失、空 `{}` 或损坏 JSON | 触发三态安全兜底，以退出码 `0` 输出零宿主机路径泄漏的合法 `result.json` |
+| `agent_overlay.json` 缺失、为空或截断损坏 | 跳过补丁并比特级保留 Turn 1 全部交付物与 `result.json`（`rc=0`） |
+| 扫描件/加密 PDF 无文本层 | 经 `/app/work/material_text.txt` 补录原文重跑；仍无文本则诚实标 `insufficient_evidence` |
+| 模板破损或运行时无 LibreOffice | 回退内置合法母版记入 `template-application.json`；PDF 诚实标 `preview_fallback` |
+| 输入缺失、空 `{}` 或损坏 JSON | 触发三态兜底，以退出码 `0` 输出零宿主机路径泄漏的合法 `result.json` |
 
-通用红线：绝不编造数字、外部 DOI/URL、图号或未执行软件状态；绝不将 `fail` 改写为 `pass`；绝不输出宿主机路径、凭据或自评打分语句。
-
-## 五、导出前自动化核验项（`C01`–`C11`）
-
-`foundry_cli.py --autofix` 会将下列 11 项读回核验写入 `/app/output/slide-export-checks.json`，`--verify` 负责只读复查而不改写 `result.json`：
-
-| 编号 | 核验项 | 机械通过标准 |
-|---|---|---|
-| `C01` | OOXML 压缩包与页数一致 | `deck.pptx` ZIP 校验无损，且 `slideN.xml` 数量等于规划页数（`>= 1`） |
-| `C02` | 原生占位符绑定与要点上限 | `bare_txbox == 0`、占位符绑定率 `>= 0.80`，正文页 `<= 4` 要点、回顾页 `<= 8` 要点 |
-| `C03` | 讲稿物理隔离 | 讲稿仅存在于 `notesSlideN.xml` 与 `speaker-notes.md`，正文零泄漏且非机械复读 |
-| `C04` | 页级来源可回溯 | 每个非封面正文页均含有效 `paragraph_id`、`source_id` 与逐字 `quote` |
-| `C05` | 字体方案与画布尺寸一致 | 16:9 画布无 `screen4x3` 冲突，每个 `<a:rPr>` 显式声明 `latin`/`ea`/`cs` |
-| `C06` | 2D AABB 零重叠与画布边界 | 任意非背景形状重叠率 `<= 2%`，零越界形状 |
-| `C07` | 折行不溢出与可读字号 | 中英视觉宽估算总高不超占位符容积，正文最小字号 `>= 13 pt` |
-| `C08` | WCAG 2.1 前景对比度 | 普通正文前景/背景对比度 `>= 4.5:1`，大号粗体标题 `>= 3.0:1` |
-| `C09` | 多级预览与 PDF 渲染一致 | 每页 PNG 均通过非空白像素方差回读，PDF 状态如实登记（不伪造） |
-| `C10` | 人工复核诚实状态 | `manual_confirmation.status == "pending_human_review"`，`confirmed_by/at` 保持 `null` |
-| `C11` | 图表核查与往返打开 | 零孤儿图号、零示意图冒充实验数据，安装 `python-pptx` 时只读往返打开通过 |
-
-## 六、模块、交付物与参考资产索引
-
-| 脚本 / 目录 | 职责说明 |
+| 核验项 | 机械通过标准（写入 `/app/output/slide-export-checks.json`） |
 |---|---|
-| `scripts/foundry_cli.py` | 统一 CLI 入口：两阶段取证/构筑（`--autofix`）、只读核验（`--verify`）与 22 项离线自检（`--selftest`） |
-| `scripts/deck_foundry/models.py` | 不可变数据类、2D 几何框代数与 WCAG 相对亮度运算模型 |
-| `scripts/deck_foundry/contract_ingestor.py` | 多格式材料扫描、PDF 布局/增益统计、表格与图注抽取、`deck_brief.md` 建账 |
-| `scripts/deck_foundry/template_resolver.py` | `.pptx`/`.potx` 三层 `slide -> layout -> master` `<a:xfrm>` 与主题方案解析 |
-| `scripts/deck_foundry/evidence_ledger.py` | 统计尾保护逐字裁剪、词边界数值核对、四类图表审计、多别名契约路由与字节压紧 |
-| `scripts/deck_foundry/slide_builder.py` | 中英视觉宽排版、续页拆分、2D AABB 排斥求解、原生 `<p:ph>` PresentationML 编译 |
-| `scripts/deck_foundry/ooxml_geometry_auditor.py` | `deck.pptx` ZIP XML 读回审查与 `C01`–`C11` 报告生成 |
-| `scripts/deck_foundry/preview_exporter.py` | 分层 SVG、三级 PNG/PDF 渲染、非空白像素回读与终审 SHA-256 跨文件同步 |
+| `C01`–`C03` | ZIP 无损且页数一致；`bare_txbox == 0` 且正文 `<= 4` 要点；讲稿仅入 `notesSlide` 与 `speaker-notes.md` 非复读 |
+| `C04`–`C06` | 非封面页均含精准 `paragraph_id` 与逐字 `quote`；16:9 无 `screen4x3` 且全 `<a:rPr>` 含三脚本；AABB 零重叠 |
+| `C07`–`C09` | 中英折行零溢出且正文 `>= 13 pt`；WCAG `>= 4.5:1`；逐页 PNG 非空白且 `pdf_status`（`exported`/`preview_fallback`）诚实 |
+| `C10`–`C11` | `manual_confirmation` 恒为 `pending_human_review`；零孤儿图号、零示意图混挂图表，通过 `python-pptx` 往返打开 |
 
-- **核心伴生落盘文件（`/app/output/`）**：`result.json`、`deck.pptx`、`deck.pdf`（运行时可用时）、`slides/slide-NN.svg`、`slides/slide-NN.png`、`previews/slide_NN.png`、`speaker-notes.md`、`slide-evidence-map.json`、`slide-export-checks.json`、`slide-evidence-report.md`、`template-application.json`（含外部模板时）、`run-review.md`、`verify-report.json`（含 PDF 输入时另含 `document-structure.json`、`gain-report.json`、`gain-report.md`）。
-- **可复用资产与参考文档**：`assets/alias-registry.json`、`assets/governance-policy.json`、`assets/deliverable-schema.md`、`references/contract-resolution-spec.md`、`references/evidence-and-quote-discipline.md`、`references/ooxml-master-and-aabb-guide.md`、`references/two-phase-execution-protocol.md`、`examples/solid_state_electrolyte_demo/`。
+- **核心模块**：`scripts/foundry_cli.py`（`run-all`/`finalize`/`verify`/`--selftest` 35 项自检）、`scripts/deck_foundry/deck_synthesizer.py`、`contract_ingestor.py`、`template_resolver.py`、`evidence_ledger.py`、`slide_builder.py`、`ooxml_geometry_auditor.py`、`preview_exporter.py`。
+- **资产与示例**：`assets/alias-registry.json`、`assets/governance-policy.json`、`assets/deliverable-schema.md`、`references/*.md`、`examples/solid_state_electrolyte_demo/`、`examples/perovskite_photovoltaic_demo/`。
+
+### 标准落盘产物（`/app/output/`，统一同步最终 `deck.pptx` 64 位 SHA-256）
+
+| 相对路径 | 交付角色与核验要点 |
+|---|---|
+| `result.json` | 压缩版主结果（`path_object <= 14,500 B`，其余 `<= 18,000 B`），含全部契约根键、锚点根键与 CSV 守恒摘要 |
+| `deck.pptx` | 原生继承 `<p:ph>` 占位符、含 100% 全列 `<a:tbl>` 与同量纲 `<c:chart>` 的可编辑演示文稿 |
+| `deck.pdf` / `previews/slide_NN.png` | 矢量或 `preview_fallback` PDF 及逐页像素级零碰撞 PNG（附 `slides/slide-NN.svg`） |
+| `speaker-notes.md` / `slide-evidence-map.json` | 物理隔离演讲备注与逐页原文逐字 `quote` 溯源映射 |
+| `slide-export-checks.json` / `slide-evidence-report.md` | `C01`–`C11` 读回审计、全量 CSV 核对表与运行摘要 `run-review.md` |

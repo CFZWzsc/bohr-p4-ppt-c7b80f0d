@@ -10,8 +10,9 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-from .evidence_ledger import ContractRouter, ExhibitValidator, NumericAuditor, QuoteVerifier
-from .models import EvidenceClass, ExhibitAnchor, ParagraphAnchor, SlideBlueprintItem, TemplateDescriptor
+from .deck_synthesizer import DeterministicDeckSynthesizer
+from .evidence_ledger import ContractRouter, ExhibitValidator, NumericAuditor
+from .models import EvidenceClass, ExhibitAnchor, ParagraphAnchor
 from .template_resolver import TemplateResolver
 
 MATERIAL_SUFFIXES: frozenset[str] = frozenset({
@@ -215,12 +216,16 @@ class PdfExtractor:
 
 
 class CorpusIngestor:
-    """Discovers /input case, manifest, materials, agent fallback text, and templates."""
+    """Discovers /input case across 4 topologies, parses manuscripts/LaTeX/tables, and writes compact briefs."""
 
     _CAPTION_RX = re.compile(
         r"(?m)^\s*((?:Figure|Fig\.?|Table|Tab\.?|图|表)\s*[Ss]?\d+[A-Za-z]?)\s*[:：.\-]\s*(.+)$",
         re.IGNORECASE,
     )
+    _LATEX_TITLE_RX = re.compile(r"\\title\{([^{}]+)\}")
+    _LATEX_SEC_RX = re.compile(r"\\(?:sub)*section\*?\{([^{}]+)\}")
+    _LATEX_CAP_RX = re.compile(r"\\caption\{([^{}]+)\}")
+    _NUM_HEADING_RX = re.compile(r"^(?:\d+(?:\.\d+)?\.?\s+[A-Z\u4e00-\u9fff][^\n]{2,64}|(?:Abstract|Introduction|Background|Methods?|Experimental|Results?|Discussion|Ablation|Limitations?|Conclusions?|Outlook)\s*)$")
 
     @staticmethod
     def load_json_bom(path: Path) -> Any:
@@ -228,51 +233,143 @@ class CorpusIngestor:
             return json.load(fh)
 
     @classmethod
-    def discover_case(cls, input_dir: Path) -> tuple[dict[str, Any], Path | None]:
+    def _parse_case_file(cls, path: Path) -> tuple[dict[str, Any] | None, str]:
+        try:
+            loaded = cls.load_json_bom(path)
+        except Exception as exc:
+            return None, f"{path.name}: malformed JSON ({type(exc).__name__}: {exc})"
+        if not isinstance(loaded, dict) or not loaded:
+            return None, f"{path.name}: empty or non-object JSON"
+        return loaded, ""
+
+    @classmethod
+    def discover_case(
+        cls,
+        input_dir: Path,
+        explicit_case: Path | None = None,
+    ) -> tuple[dict[str, Any], Path | None, str]:
+        """Auto-discover case across all 4 Harbor/Wenyon/CLI topologies without swallowing parse errors."""
+        # Topology 4: explicit --case file or directory
+        if explicit_case is not None:
+            if explicit_case.is_file():
+                obj, err = cls._parse_case_file(explicit_case)
+                if obj is not None:
+                    return obj, explicit_case, "explicit_case_flag"
+                return {}, explicit_case, f"explicit_case_invalid:{err}"
+            if explicit_case.is_dir():
+                input_dir = explicit_case
+            else:
+                return {}, explicit_case, "explicit_case_missing"
+
+        # If --input itself points to a JSON case file
+        if input_dir.is_file() and input_dir.suffix.lower() == ".json":
+            obj, err = cls._parse_case_file(input_dir)
+            if obj is not None:
+                return obj, input_dir, "explicit_input_json_file"
+            return {}, input_dir, f"input_json_invalid:{err}"
+
         if not input_dir.is_dir():
-            return {}, None
-        for candidate in (input_dir / "case.json", input_dir / "input_manifest.json"):
-            if candidate.is_file():
-                try:
-                    loaded = cls.load_json_bom(candidate)
-                    if isinstance(loaded, dict):
-                        return loaded, candidate
-                except Exception:
-                    pass
-        for fp in sorted(input_dir.rglob("case.json")):
-            if fp.is_file():
-                try:
-                    loaded = cls.load_json_bom(fp)
-                    if isinstance(loaded, dict):
-                        return loaded, fp
-                except Exception:
-                    continue
-        return {}, None
+            return {}, None, "input_dir_missing"
+
+        # Topology 1 (/input/case.json) & Topology 2 (/input/input.json, input_manifest.json)
+        for fname, topo in (
+            ("case.json", "input_case_json"),
+            ("input.json", "input_input_json"),
+            ("input_manifest.json", "input_manifest_json"),
+        ):
+            cand = input_dir / fname
+            if cand.is_file():
+                obj, err = cls._parse_case_file(cand)
+                if obj is not None:
+                    return obj, cand, topo
+                return {}, cand, f"{topo}_invalid:{err}"
+
+        # Topology 3a: Wenyon environment/cases/C01/input.json or nested case.json / input.json
+        wenyon_c01 = input_dir / "environment" / "cases" / "C01" / "input.json"
+        nested_candidates: list[tuple[Path, str]] = []
+        if wenyon_c01.is_file():
+            nested_candidates.append((wenyon_c01, "wenyon_c01_input_json"))
+        for pat, topo in (
+            ("environment/cases/*/input.json", "wenyon_cases_input_json"),
+            ("environment/cases/*/case.json", "wenyon_cases_case_json"),
+        ):
+            for fp in sorted(input_dir.glob(pat)):
+                if fp.is_file() and fp != wenyon_c01:
+                    nested_candidates.append((fp, topo))
+        for fname, topo in (("case.json", "nested_case_json"), ("input.json", "nested_input_json")):
+            for fp in sorted(input_dir.rglob(fname)):
+                if fp.is_file() and all(fp != existing for existing, _ in nested_candidates):
+                    nested_candidates.append((fp, topo))
+
+        for fp, topo in nested_candidates:
+            obj, err = cls._parse_case_file(fp)
+            if obj is not None:
+                return obj, fp, topo
+            return {}, fp, f"{topo}_invalid:{err}"
+
+        # Topology 3b: Raw /input/original.png + /input/task.md (or manuscript + task.md) without case.json
+        task_txt = cls.find_task_text(input_dir)
+        raw_mats = cls.discover_materials(input_dir)
+        if task_txt.strip() or raw_mats:
+            cid = re.sub(r"[^A-Za-z0-9_.-]+", "-", input_dir.name).strip("-") or "local-case"
+            synthesized = {
+                "case_id": cid,
+                "task_instruction": task_txt.strip()[:900] or "Convert supplied research materials into an editable academic presentation.",
+                "output_contract": {
+                    "case_id": "case identifier",
+                    "status": "answered|partial|insufficient_evidence|input_error",
+                    "slide_outline": "ordered assertion-evidence slide outline",
+                    "page_evidence_map": "per-slide provenance and verbatim quotes",
+                    "editable_source": "editable deck.pptx record",
+                    "export_artifact": "rendered PDF and PNG previews",
+                    "render_and_version_log": "OOXML geometry, contrast, and version SHA-256 log",
+                    "compliance_checks": "C01-C11 export checks",
+                    "exceptions": "unresolved issues (empty array when clean)",
+                },
+            }
+            anchor_p = (input_dir / "task.md") if (input_dir / "task.md").is_file() else (raw_mats[0] if raw_mats else input_dir)
+            return synthesized, anchor_p, "task_md_synthesized"
+
+        return {}, None, "not_found"
 
     @staticmethod
-    def find_task_text(input_dir: Path) -> str:
-        if not input_dir.is_dir():
-            return ""
-        for fp in sorted(input_dir.rglob("*")):
-            if fp.is_file() and fp.name.lower() in {"task.md", "task.txt"}:
-                return fp.read_text(encoding="utf-8", errors="replace")
+    def find_task_text(input_dir: Path, extra_dir: Path | None = None) -> str:
+        roots = [d for d in (extra_dir, input_dir) if d is not None and d.is_dir()]
+        seen: set[Path] = set()
+        for root in roots:
+            r_res = root.resolve()
+            if r_res in seen:
+                continue
+            seen.add(r_res)
+            for name in ("task.md", "task.txt"):
+                direct = root / name
+                if direct.is_file():
+                    return direct.read_text(encoding="utf-8", errors="replace")
+            for fp in sorted(root.rglob("*")):
+                if fp.is_file() and fp.name.lower() in {"task.md", "task.txt"}:
+                    return fp.read_text(encoding="utf-8", errors="replace")
         return ""
 
     @staticmethod
-    def discover_materials(input_dir: Path) -> list[Path]:
-        if not input_dir.is_dir():
-            return []
+    def discover_materials(input_dir: Path, extra_dir: Path | None = None) -> list[Path]:
+        roots = [d for d in (extra_dir, input_dir) if d is not None and d.is_dir()]
         found: list[Path] = []
-        for fp in sorted(input_dir.rglob("*")):
-            if not fp.is_file():
-                continue
-            low = fp.name.lower()
-            if low in {"case.json", "task.md", "task.txt", "input_manifest.json"}:
-                continue
-            if low.startswith("agent_judgement") and low.endswith(".json"):
-                continue
-            if fp.suffix.lower() in MATERIAL_SUFFIXES:
-                found.append(fp)
+        seen_files: set[Path] = set()
+        for root in roots:
+            for fp in sorted(root.rglob("*")):
+                if not fp.is_file():
+                    continue
+                resolved = fp.resolve()
+                if resolved in seen_files:
+                    continue
+                low = fp.name.lower()
+                if low in {"case.json", "input.json", "task.md", "task.txt", "input_manifest.json"}:
+                    continue
+                if low.startswith("agent_judgement") and low.endswith(".json"):
+                    continue
+                if fp.suffix.lower() in MATERIAL_SUFFIXES:
+                    seen_files.add(resolved)
+                    found.append(fp)
 
         def sort_rank(p: Path) -> tuple[int, str]:
             ext = p.suffix.lower()
@@ -287,17 +384,34 @@ class CorpusIngestor:
         return sorted(found, key=sort_rank)
 
     @staticmethod
+    def _extract_markdown_tables(text: str, src_name: str) -> list[dict[str, Any]]:
+        tables: list[dict[str, Any]] = []
+        lines = text.splitlines()
+        idx = 0
+        while idx + 2 < len(lines):
+            if "|" in lines[idx] and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[idx + 1]):
+                raw_rows: list[list[str]] = []
+                j = idx
+                while j < len(lines) and "|" in lines[j]:
+                    if j != idx + 1:
+                        cells = [c.strip() for c in lines[j].strip().strip("|").split("|")]
+                        if any(cells):
+                            raw_rows.append(cells[:10])
+                    j += 1
+                if len(raw_rows) >= 2:
+                    tables.append({"file": src_name, "rows": raw_rows[:10], "markdown": "\n".join(lines[idx:j])})
+                idx = j
+            else:
+                idx += 1
+        return tables
+
+    @staticmethod
     def split_paragraphs(text: str) -> list[str]:
         return [blk.strip() for blk in re.split(r"\n\s*\n", text or "") if blk.strip()]
 
     @staticmethod
     def split_sentences(text: str) -> list[str]:
-        if not text:
-            return []
-        safe = re.sub(r"(\d)\.(\d)", r"\1<DEC>\2", text)
-        safe = re.sub(r"\b(Fig|Eq|Tab|vs|e\.g|i\.e|et al|approx)\.", r"\1<ABR>", safe, flags=re.I)
-        parts = re.split(r"(?<=[.!?。！？；;])\s+(?=[^\s])", safe)
-        return [p.replace("<DEC>", ".").replace("<ABR>", ".").strip() for p in parts if p.strip()]
+        return DeterministicDeckSynthesizer.split_sentences(text)
 
     @staticmethod
     def read_csv_table(path: Path) -> tuple[str, list[list[str]]]:
@@ -307,7 +421,7 @@ class CorpusIngestor:
         try:
             for row in csv.reader(io.StringIO(raw), delimiter=delim):
                 if any(cell.strip() for cell in row):
-                    rows.append([cell.strip() for cell in row[:8]])
+                    rows.append([cell.strip() for cell in row[:10]])
         except Exception:
             pass
         if not rows:
@@ -317,20 +431,31 @@ class CorpusIngestor:
             "| " + " | ".join("---" for _ in rows[0]) + " |",
             *("| " + " | ".join(r) + " |" for r in rows[1:12]),
         ]
-        return "\n".join(md), rows[:8]
+        return "\n".join(md), rows[:10]
 
-    def ingest(self, input_dir: Path, work_dir: Path, out_dir: Path) -> dict[str, Any]:
+    def ingest(
+        self,
+        input_dir: Path,
+        work_dir: Path,
+        out_dir: Path,
+        *,
+        explicit_case: Path | None = None,
+    ) -> dict[str, Any]:
         work_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         fig_dir = work_dir / "extracted_figures"
 
-        case, case_path = self.discover_case(input_dir)
-        task_text = self.find_task_text(input_dir)
+        case, case_path, topology = self.discover_case(input_dir, explicit_case=explicit_case)
+        case_parent = case_path.parent if (case_path is not None and case_path.is_file()) else None
+        effective_dir = case_parent if case_parent is not None else input_dir
+        task_text = self.find_task_text(input_dir, extra_dir=case_parent)
         specs = ContractRouter.extract_specs(case)
         style = ContractRouter.detect_style(specs)
         targets = ContractRouter.resolve_path_targets(specs)
-        templates = TemplateResolver.discover_templates(input_dir)
-        materials = self.discover_materials(input_dir)
+        templates = TemplateResolver.discover_templates(effective_dir)
+        if not templates and case_parent is not None and input_dir.is_dir() and case_parent.resolve() != input_dir.resolve():
+            templates = TemplateResolver.discover_templates(input_dir)
+        materials = self.discover_materials(input_dir, extra_dir=case_parent)
 
         anchors: list[ParagraphAnchor] = []
         exhibits: list[ExhibitAnchor] = []
@@ -339,31 +464,85 @@ class CorpusIngestor:
         anomalies: list[str] = []
         files_read: list[str] = []
         gain_reports: list[dict[str, Any]] = []
+        document_title = ""
         pid_seq = 0
+        tex_fig_seq = 0
+        tex_tab_seq = 0
 
         def append_text_blocks(blob: str, src_name: str, page_no: int = 1) -> None:
-            nonlocal pid_seq
+            nonlocal pid_seq, document_title, tex_fig_seq, tex_tab_seq
             section = "Overview"
+            m_title = self._LATEX_TITLE_RX.search(blob)
+            if m_title and not document_title:
+                document_title = m_title.group(1).strip()[:120]
+
+            if src_name.lower().endswith(".md"):
+                md_tbls = self._extract_markdown_tables(blob, src_name)
+                if md_tbls:
+                    csv_tables.extend(md_tbls)
+
             for chunk in self.split_paragraphs(blob):
                 lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
                 if not lines:
                     continue
-                if lines[0].startswith("#"):
-                    section = lines[0].lstrip("#").strip()[:72]
+                first_ln = lines[0]
+                if first_ln.startswith("#"):
+                    heading = first_ln.lstrip("#").strip()
+                    if first_ln.startswith("# ") and not document_title:
+                        document_title = heading[:120]
+                    section = heading[:72]
                     body = "\n".join(lines[1:]).strip()
+                    if not body:
+                        continue
+                elif self._LATEX_SEC_RX.search(first_ln):
+                    sec_m = self._LATEX_SEC_RX.search(first_ln)
+                    section = sec_m.group(1).strip()[:72] if sec_m else section
+                    rest = self._LATEX_SEC_RX.sub("", first_ln).strip()
+                    body = "\n".join(([rest] if rest else []) + lines[1:]).strip()
+                    if not body:
+                        continue
+                elif len(lines) >= 2 and self._NUM_HEADING_RX.match(first_ln):
+                    section = first_ln[:72]
+                    body = "\n".join(lines[1:]).strip()
+                    if not body:
+                        continue
+                elif first_ln.startswith("\\begin{abstract}"):
+                    section = "Abstract"
+                    body = "\n".join(lines).replace("\\begin{abstract}", "").replace("\\end{abstract}", "").strip()
                     if not body:
                         continue
                 else:
                     body = "\n".join(lines).strip()
+
+                # Skip pure LaTeX preamble chunks without scientific prose
+                if src_name.lower().endswith(".tex") and body.startswith(("\\documentclass", "\\usepackage", "\\begin{document}", "\\maketitle", "\\end{document}")):
+                    if "\\section" not in body and "\\begin{abstract}" not in body:
+                        continue
+
                 pid_seq += 1
                 pid = f"P{pid_seq:03d}"
                 anchors.append(ParagraphAnchor(pid, src_name, page_no, section, body, f"p{page_no}-b{pid_seq}"))
+                matched_here = False
                 for cm in self._CAPTION_RX.finditer(body):
+                    matched_here = True
                     eid = re.sub(r"\s+", " ", cm.group(1)).strip()
                     cap = cm.group(2).strip()
                     exhibits.append(
                         ExhibitAnchor(eid, ExhibitValidator.classify(eid, cap), cap[:240], pid, page_no, src_name)
                     )
+                if not matched_here and "\\caption{" in body:
+                    for lm in self._LATEX_CAP_RX.finditer(body):
+                        cap = lm.group(1).strip()
+                        is_tbl = ("\\begin{table" in body.lower()) or cap.lower().startswith("table")
+                        if is_tbl:
+                            tex_tab_seq += 1
+                            eid = f"Table {tex_tab_seq}"
+                        else:
+                            tex_fig_seq += 1
+                            eid = f"Figure {tex_fig_seq}"
+                        exhibits.append(
+                            ExhibitAnchor(eid, ExhibitValidator.classify(eid, cap), cap[:240], pid, page_no, src_name)
+                        )
 
         # Agent-supplied fallback extracted text (/app/work/material_text.txt or /app/work/extracted/*.txt)
         fallback_mat = work_dir / "material_text.txt"
@@ -409,12 +588,19 @@ class CorpusIngestor:
                     )
                     append_text_blocks(f"## Table Data ({fp.name})\n{raw_lines}", fp.name, 1)
             elif ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}:
+                files_read.append(fp.name)
                 figures.append({"file": fp.name, "path": str(fp), "page": 1, "source_pdf": fp.name})
             else:
                 txt = fp.read_text(encoding="utf-8-sig", errors="replace").strip()
                 if txt:
                     files_read.append(fp.name)
                     append_text_blocks(txt, fp.name, 1)
+
+        # Topology 3b fallback: when no case.json exists (e.g. /input/original.png + /input/task.md),
+        # ingest task.md text paragraphs if no separate manuscript text was present!
+        if topology == "task_md_synthesized" and not anchors and task_text.strip():
+            files_read.append("task.md")
+            append_text_blocks(task_text, "task.md", 1)
 
         # Pair extracted images to non-table exhibits deterministically
         bound_exhibits: list[ExhibitAnchor] = []
@@ -446,56 +632,20 @@ class CorpusIngestor:
 
         quant_anchors = NumericAuditor.extract_quantities("\n".join(a.body for a in anchors))[:28]
 
-        # Build compact /app/work/deck_brief.md (<= 6.5 KB) with embedded contract + schema
-        self._write_deck_brief(
-            work_dir / "deck_brief.md",
-            case=case,
-            specs=specs,
-            style=style.value,
-            targets=targets,
-            files_read=files_read,
-            anchors=anchors,
-            templates=templates,
-            exhibits=bound_exhibits,
-            figures=figures,
-            quant_anchors=quant_anchors,
-            anomalies=anomalies,
-        )
-
-        # Persist agent_tasks.json (compatible with two-phase workflow)
-        (work_dir / "agent_tasks.json").write_text(
-            json.dumps(
-                {
-                    "case_id": case.get("case_id", ""),
-                    "contract_style": style.value,
-                    "contract_keys": list(specs.keys()),
-                    "resolved_targets": targets,
-                    "paragraph_count": len(anchors),
-                    "template_count": len(templates),
-                    "next_files": [
-                        "/app/work/slide_plan.json",
-                        f"/app/output/{targets['evidence_report']}",
-                        "/app/output/result.json",
-                    ],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-
         primary_tpl = templates[0] if templates else None
         state = {
             "case": case,
             "case_found": case_path is not None and bool(case),
+            "input_topology": topology,
+            "effective_input_dir": str(effective_dir),
+            "document_title": document_title,
             "task_text": task_text[:2800],
             "contract_specs": specs,
             "contract_style": style.value,
             "path_targets": targets,
             "source_files": sorted(set(files_read)),
             "paragraphs": [a.as_dict() for a in anchors],
+            "total_characters": sum(len(a.body) for a in anchors),
             "exhibits": [e.as_dict() for e in bound_exhibits],
             "extracted_figures": figures,
             "csv_tables": csv_tables,
@@ -518,6 +668,80 @@ class CorpusIngestor:
             newline="\n",
         )
         return state
+
+    @staticmethod
+    def write_turn1_brief(
+        dest: Path,
+        *,
+        intake: dict[str, Any],
+        slides: list[dict[str, Any]],
+        audit_report: dict[str, Any],
+        pptx_rec: dict[str, Any],
+        result_bytes: int,
+        cap_bytes: int = 4400,
+    ) -> int:
+        """Write compact <= 4,500 B /app/work/brief.md summarizing Turn-1 outputs & optional tiny overlay schema."""
+        case = intake.get("case") or {}
+        inh = audit_report.get("ooxml_inheritance") or {}
+        geom = audit_report.get("geometry_and_readability") or {}
+        rend = audit_report.get("render_verification") or {}
+        passed = sum(1 for c in (audit_report.get("checks") or []) if c.get("result") == "pass")
+        total = len(audit_report.get("checks") or [])
+
+        pdf_exp = rend.get("pdf_export") or {}
+        header = [
+            f"# Turn-1 Complete Brief — {case.get('case_id', 'unspecified')}",
+            "",
+            f"- **Status**: Turn-1 COMPLETE (`deck.pptx`, `deck.pdf` [{pdf_exp.get('status', 'n/a')}], previews, companion JSON/MD, and minified `result.json` [{result_bytes} B] are ALREADY on disk).",
+            f"- **Topology**: `{intake.get('input_topology', 'unknown')}` | **Sources**: {intake.get('source_files') or []} ({len(intake.get('paragraphs') or [])} anchors)",
+            f"- **OOXML Audit**: `C01-C11={passed}/{total}` | `inherited={inh.get('template_inherited')}` | `ph={inh.get('placeholder_bound_shapes')}` | `bare_txbox={inh.get('bare_textbox_shapes')}` | `tbl={inh.get('native_tables_count', 0)}` | `chart={inh.get('native_charts_count', 0)}` | `overlaps={len(geom.get('aabb_overlaps') or [])}`",
+            f"- **Deck**: `{pptx_rec['path']}` (`{pptx_rec['bytes']}` B, `sha256={pptx_rec['sha256'][:16]}`) | **Renderer**: `{rend.get('renderer')}` | **Anomalies**: {intake.get('anomalies') or []}",
+            "",
+            "## Source Section Facts (Verbatim Anchors)",
+        ]
+        fact_lines: list[str] = []
+        for p in (intake.get("paragraphs") or [])[:10]:
+            snip = re.sub(r"\s+", " ", str(p.get("text") or "")).strip()[:112]
+            fact_lines.append(f"- `{p['paragraph_id']}` [{p.get('section', '')}]: {snip}")
+
+        slide_header = ["", "## Turn-1 Synthesized Slides (Canonical Arc)"]
+        slide_lines: list[str] = []
+        for s in slides:
+            ex = s.get("exhibit") if isinstance(s.get("exhibit"), dict) else {}
+            pv = s.get("provenance") if isinstance(s.get("provenance"), dict) else {}
+            media_tag = f"tbl({len((s.get('table_rows') or [[]])[0])}c)" if s.get("table_rows") else ("chart" if s.get("chart_spec") else (ex.get("image_file") or "-"))
+            ex_tag = f"{ex.get('exhibit_id', '-')}({ex.get('evidence_class', '')})" if ex.get("exhibit_id") else "-"
+            slide_lines.append(
+                f"- **S{s['slide_number']}** [`{s.get('role', 'evidence')}`] {str(s.get('action_title') or '')[:58]} "
+                f"| ex={ex_tag} | media={media_tag} | pid={','.join(pv.get('paragraph_ids') or [])}"
+            )
+
+        quant_line = ", ".join((intake.get("quant_anchors") or [])[:12])
+        quant_section = ["", "## Quantitative Anchors", quant_line] if quant_line else []
+
+        footer = [
+            "",
+            "## Optional Turn-3 Tiny Overlay (`/app/work/agent_overlay.json`, <= 2,500 B)",
+            "Turn-1 deliverables are already complete. Optionally refine slide 1-N titles/bullets/notes/provenance via a compact overlay, then run `finalize --autofix`:",
+            "- **Anti-Overclaim Guardrail**: NEVER add unquoted causal or absolute claims (e.g. '排除形貌影响', '120h无衰减', '完全无副反应') not verbatim in the source.",
+            "```json",
+            '{"summary":"一句凝练总结","slides":[{"slide_no":1,"title":"封面标题","subtitle":"副标题"},{"slide_no":2,"title":"主张标题","bullets":["要点1","要点2"],"speaker_notes":"非复读讲稿"}]}',
+            "```",
+            "Do NOT read `/skills/weekly-skill/scripts/*.py` or write unrequested `.md` files. Stop immediately with a concise summary once `finalize --autofix` reports `stop_recommended: true`.",
+        ]
+
+        text = "\n".join(header + fact_lines + slide_header + slide_lines + quant_section + footer) + "\n"
+        if len(text.encode("utf-8")) > cap_bytes:
+            short_facts = [ln[:96] for ln in fact_lines[:8]]
+            compact_slides = [ln[:106] for ln in slide_lines]
+            text = "\n".join(header + short_facts + slide_header + compact_slides + footer) + "\n"
+        if len(text.encode("utf-8")) > cap_bytes:
+            raw_b = text.encode("utf-8")[: cap_bytes - 4]
+            text = raw_b.decode("utf-8", errors="ignore").rstrip() + "\n"
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8", newline="\n")
+        return dest.stat().st_size
 
     @staticmethod
     def _write_pdf_telemetry(
@@ -554,212 +778,7 @@ class CorpusIngestor:
             )
         (out_dir / "gain-report.md").write_text("\n".join(rows) + "\n", encoding="utf-8", newline="\n")
 
-    @staticmethod
-    def _write_deck_brief(
-        dest: Path,
-        *,
-        case: dict[str, Any],
-        specs: dict[str, Any],
-        style: str,
-        targets: dict[str, str],
-        files_read: list[str],
-        anchors: list[ParagraphAnchor],
-        templates: list[TemplateDescriptor],
-        exhibits: list[ExhibitAnchor],
-        figures: list[dict[str, Any]],
-        quant_anchors: list[str],
-        anomalies: list[str],
-    ) -> None:
-        lines = [
-            f"# Academic Deck Intake Brief — {case.get('case_id', 'unspecified')}",
-            "",
-            f"- **Audience**: {case.get('audience', 'Academic Seminar')} | **Duration**: {case.get('duration_minutes', 12)} min | **Slides**: {case.get('min_slides', 6)}-{case.get('max_slides', 10)}",
-            f"- **Contract Style**: `{style}` | **Files Read**: {sorted(set(files_read)) or ['none']} ({len(anchors)} anchors)",
-            f"- **Output Targets**: `{json.dumps(targets, ensure_ascii=False)}`",
-            f"- **Anomalies**: {anomalies or '[]'}",
-            "",
-            "## Runtime `output_contract`",
-            "```json",
-            json.dumps(specs, ensure_ascii=False, indent=2)[:2000],
-            "```",
-            "",
-            "## Template & Placeholder Profile",
-        ]
-        if templates:
-            for tpl in templates:
-                lines.append(
-                    f"- `{tpl.filename}` readable={tpl.readable} size={round(tpl.slide_w/914400,2)}x{round(tpl.slide_h/914400,2)}in "
-                    f"masters={len(tpl.master_parts)} layouts={len(tpl.layouts)} recommended={tpl.recommended}"
-                )
-                for lay in tpl.layouts[:8]:
-                    slot_sig = [f"{s.ph_type}(idx={s.idx})" for s in lay.slots]
-                    lines.append(f"  - `{lay.part}` ({lay.name}): {slot_sig}")
-        else:
-            lines.append("- None supplied; native built-in 16:9 dual-layout placeholder master will be applied.")
-
-        lines.extend(["", "## Detected Exhibits (Strict 4-Class Taxonomy)"])
-        if exhibits:
-            for ex in exhibits[:12]:
-                lines.append(
-                    f"- **{ex.exhibit_id}** [`{ex.evidence_class.value}`] ({ex.pid} p.{ex.page}, img={ex.image_file or 'none'}): {ex.caption[:130]}"
-                )
-        else:
-            lines.append("- No captioned Figure/Table lines detected; anchor directly to section & paragraph_id.")
-
-        if figures:
-            lines.extend(["", "## Extracted Figure Files (`/app/work/extracted_figures/`)"])
-            for fg in figures[:8]:
-                lines.append(f"- `{fg['file']}` (p.{fg.get('page', 1)}, {fg.get('width_px', '?')}x{fg.get('height_px', '?')})")
-
-        if quant_anchors:
-            lines.extend(["", "## Quantitative Anchors (Conserve Verbatim)", ", ".join(quant_anchors)])
-
-        lines.extend([
-            "",
-            "## Compact `/app/work/slide_plan.json` Schema",
-            "```json",
-            '{"case_id":"...","deck_title":"...","subtitle":"...","audience":"...","duration_minutes":12,"output_pptx_name":"deck.pptx","output_pdf_name":"deck.pdf","ghost_deck_arc":["claim1","claim2"],"slides":[{"slide_number":1,"role":"cover|problem|method|evidence|ablation|limitations|conclusion","action_title":"Complete sentence claim (<=48 chars)","bullets":["<=4 concise bullets"],"table_rows":[["ColA","ColB"]],"exhibit":{"exhibit_id":"Figure 1","evidence_class":"schematic_diagram|experimental_result|data_table|prior_work_baseline","image_file":"","caption_summary":""},"speaker_notes":"Non-repeating transition & Q&A notes","provenance":{"section":"...","pages":[1],"paragraph_ids":["P001"],"cited_exhibits":["Figure 1"],"source_quote":"Exact verbatim quote from evidence_ledger.txt"}}]}',
-            "```",
-        ])
-        dest.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-
     @classmethod
     def synthesize_default_plan(cls, intake: dict[str, Any]) -> dict[str, Any]:
-        """Build an Assertion-Evidence deck plan preserving real Figure/Table exhibits (NEVER 'Text' fallback when real exhibit exists)."""
-        case = intake.get("case") or {}
-        paras: list[dict[str, Any]] = intake.get("paragraphs") or []
-        exhibits: list[dict[str, Any]] = intake.get("exhibits") or []
-        csv_tables: list[dict[str, Any]] = intake.get("csv_tables") or []
-        targets = intake.get("path_targets") or {}
-        case_id = str(case.get("case_id") or "academic-case")
-        max_slides = max(3, min(12, int(case.get("max_slides") or 8)))
-
-        if not paras:
-            return {"case_id": case_id, "deck_title": case_id, "slides": []}
-
-        body_paras = [p for p in paras if not str(p.get("section", "")).startswith("Table Data")] or paras
-        first = body_paras[0]
-        first_sents = cls.split_sentences(first["text"])
-        cover_title = (
-            first["section"]
-            if first["section"] not in ("Overview", "")
-            else QuoteVerifier.clip_verbatim_preserve_stats(first_sents[0] if first_sents else first["text"], 64)
-        )
-
-        slides: list[SlideBlueprintItem] = [
-            SlideBlueprintItem(
-                slide_number=1,
-                role="cover",
-                action_title=cover_title,
-                subtitle=f"{case.get('audience', 'Academic Seminar')} · {case.get('duration_minutes', 12)} min",
-                bullets=[QuoteVerifier.clip_verbatim_preserve_stats(first_sents[0] if first_sents else first["text"], 140)],
-                speaker_notes=(
-                    f"开场交代汇报背景、听众关切与后续四段论证结构（痛点、方法、实测证据、局限展望），核心依据见 {first['paragraph_id']}。"
-                ),
-                section=first["section"],
-                pages=[int(first["page"])],
-                paragraph_ids=[first["paragraph_id"]],
-                source_file=first["source_id"],
-                source_quote=QuoteVerifier.clip_verbatim_preserve_stats(first["text"], 260),
-            )
-        ]
-
-        ex_by_pid = {e["paragraph_id"]: e for e in exhibits}
-        ex_by_tok: dict[str, dict[str, Any]] = {}
-        for ex in exhibits:
-            for tok in ExhibitValidator.canonical_tokens(ex["exhibit_id"]):
-                ex_by_tok[tok.lower()] = ex
-        used_ex: set[str] = set()
-        role_seq = ("problem", "method", "evidence", "ablation", "limitations", "conclusion")
-
-        candidates = body_paras[1:] if len(body_paras) > 1 else body_paras
-        for idx, para in enumerate(candidates[: max_slides - 1], start=2):
-            sents = cls.split_sentences(para["text"]) or [para["text"]]
-            sec_low = para["section"].lower()
-            if any(w in sec_low for w in ("intro", "background", "problem", "gap", "背景", "问题")):
-                role = "problem"
-            elif any(w in sec_low for w in ("method", "protocol", "synth", "design", "方法", "设计")):
-                role = "method"
-            elif any(w in sec_low for w in ("limit", "discuss", "caveat", "ablat", "局限", "讨论", "消融")):
-                role = "limitations"
-            elif any(w in sec_low for w in ("conclu", "outlook", "summary", "结论", "展望")):
-                role = "conclusion"
-            else:
-                role = role_seq[min(idx - 2, len(role_seq) - 1)]
-
-            # Match real Figure/Table from paragraph caption OR inline reference before falling back
-            ex = ex_by_pid.get(para["paragraph_id"])
-            if ex is None:
-                for tok in ExhibitValidator.canonical_tokens(para["text"]):
-                    hit = ex_by_tok.get(tok.lower())
-                    if hit is not None and hit["exhibit_id"] not in used_ex:
-                        ex = hit
-                        break
-            if ex is None and role in ("method", "evidence"):
-                desired = EvidenceClass.SCHEMATIC.value if role == "method" else EvidenceClass.EXPERIMENTAL.value
-                ex = next((c for c in exhibits if c["exhibit_id"] not in used_ex and c["evidence_class"] == desired), None)
-
-            ex_id, ex_cls, img_file, cap_sum = "", "", "", ""
-            cited_ex: list[str] = []
-            if ex is not None:
-                used_ex.add(ex["exhibit_id"])
-                ex_id = ex["exhibit_id"]
-                ex_cls = ex["evidence_class"]
-                img_file = ex.get("image_file", "")
-                cap_sum = ex.get("caption", "")[:100]
-                cited_ex = [ex_id]
-            else:
-                # If paragraph inline-mentions a real Figure/Table even without separate caption block, preserve it!
-                inline_toks = ExhibitValidator.canonical_tokens(para["text"])
-                if inline_toks:
-                    ex_id = inline_toks[0]
-                    ex_cls = ExhibitValidator.classify(ex_id, para["text"]).value
-                    cited_ex = inline_toks[:2]
-
-            table_rows: list[list[str]] = []
-            if role == "evidence" and csv_tables and not img_file:
-                table_rows = csv_tables[0]["rows"][:6]
-                if not ex_id:
-                    ex_id = "Table 1"
-                    ex_cls = EvidenceClass.DATA_TABLE.value
-
-            title = QuoteVerifier.clip_verbatim_preserve_stats(sents[0], 78)
-            body_sents = sents[1:] if len(sents) > 1 else sents
-            bullets = [QuoteVerifier.clip_verbatim_preserve_stats(s, 140) for s in body_sents[:4]]
-            quote = QuoteVerifier.clip_verbatim_preserve_stats(para["text"], 280)
-
-            slides.append(
-                SlideBlueprintItem(
-                    slide_number=idx,
-                    role=role,
-                    action_title=title,
-                    bullets=bullets,
-                    table_rows=table_rows,
-                    exhibit_id=ex_id,
-                    evidence_class=ex_cls,
-                    image_file=img_file,
-                    caption_summary=cap_sum,
-                    speaker_notes=(
-                        f"讲解本页「{para['section']}」时，先承接上一页问题再点出 {para['paragraph_id']} 的核心条件与实验边界；"
-                        f"若听众追问原始统计与重复次数，可直接回溯来源文件 {para['source_id']} 第 {para['page']} 页。"
-                    ),
-                    section=para["section"],
-                    pages=[int(para["page"])],
-                    paragraph_ids=[para["paragraph_id"]],
-                    cited_exhibits=cited_ex,
-                    source_file=para["source_id"],
-                    source_quote=quote,
-                )
-            )
-
-        return {
-            "case_id": case_id,
-            "deck_title": cover_title,
-            "subtitle": str(case.get("audience") or "Academic Seminar"),
-            "audience": str(case.get("audience") or "Academic Seminar"),
-            "duration_minutes": int(case.get("duration_minutes") or 12),
-            "output_pptx_name": targets.get("pptx", "deck.pptx"),
-            "output_pdf_name": targets.get("pdf", "deck.pdf"),
-            "ghost_deck_arc": [s.action_title for s in slides],
-            "slides": [s.as_dict() for s in slides],
-        }
+        """Delegate to Turn-1 DeterministicDeckSynthesizer for publication-grade 6-8 slide synthesis."""
+        return DeterministicDeckSynthesizer.build_blueprint(intake)

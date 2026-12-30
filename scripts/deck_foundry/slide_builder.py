@@ -24,6 +24,7 @@ from .models import (
 from .template_resolver import DML_NS, PKG_REL_NS, PML_NS, REL_NS, TemplateResolver
 
 CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+CHART_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 DC_NS = "http://purl.org/dc/elements/1.1/"
 CP_NS = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
 EP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
@@ -31,6 +32,7 @@ EP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properti
 for _pfx, _uri in (
     ("p", PML_NS),
     ("a", DML_NS),
+    ("c", CHART_NS),
     ("r", REL_NS),
     ("dc", DC_NS),
     ("cp", CP_NS),
@@ -125,10 +127,17 @@ class TypographyEngine:
                 expanded.append(slide)
                 continue
 
-            # Compute effective body width (narrower if exhibit image or table occupies right column)
+            # Compute effective body box (narrower if right-half media, or full-width upper band if wide >=5-col table)
             ex = slide.get("exhibit") if isinstance(slide.get("exhibit"), dict) else {}
-            has_right_panel = bool(ex.get("image_file") or slide.get("table_rows"))
-            eff_box = body_box.split_columns(0.50)[0] if has_right_panel else body_box
+            t_rows = slide.get("table_rows") if isinstance(slide.get("table_rows"), list) else []
+            is_wide_tbl = bool(t_rows and max((len(r) for r in t_rows if isinstance(r, list)), default=0) >= 5)
+            has_right_panel = bool((not is_wide_tbl) and (ex.get("image_file") or t_rows or slide.get("chart_spec")))
+            if is_wide_tbl:
+                eff_box = Box2D(body_box.x, body_box.y, body_box.cx, int(body_box.cy * 0.40))
+            elif has_right_panel:
+                eff_box = body_box.split_columns(0.50)[0]
+            else:
+                eff_box = body_box
 
             chunks: list[list[str]] = []
             cur_chunk: list[str] = []
@@ -154,6 +163,7 @@ class TypographyEngine:
                     if part_idx > 1:
                         clone["title_suffix"] = f"〔续 {part_idx}/{total_parts}〕"
                         clone["table_rows"] = []
+                        clone["chart_spec"] = None
                         if isinstance(clone.get("exhibit"), dict):
                             clone["exhibit"] = {**clone["exhibit"], "image_file": ""}
                     expanded.append(clone)
@@ -199,6 +209,7 @@ class GeometrySolver:
         footer_box: Box2D,
         has_media: bool,
         is_cover: bool = False,
+        wide_table: bool = False,
     ) -> dict[str, Box2D]:
         margin_x = int(slide_w * 0.05)
         margin_top = int(slide_h * 0.05)
@@ -240,9 +251,17 @@ class GeometrySolver:
             "footer": safe_footer,
         }
         if has_media:
-            left_b, right_b = safe_body_full.split_columns(left_ratio=0.51, gap=gap_x)
-            boxes["body"] = left_b
-            boxes["media"] = right_b
+            if wide_table:
+                # Full-width stacked layout for >=5-column CSV tables so 100% of columns fit with zero collision!
+                top_h = max(int(safe_body_full.cy * 0.37), int(slide_h * 0.21))
+                tbl_y = safe_body_full.y + top_h + gap_y
+                tbl_h = max(int(slide_h * 0.24), safe_body_full.bottom - tbl_y)
+                boxes["body"] = Box2D(safe_body_full.x, safe_body_full.y, safe_body_full.cx, top_h)
+                boxes["media"] = Box2D(safe_body_full.x, tbl_y, safe_body_full.cx, tbl_h)
+            else:
+                left_b, right_b = safe_body_full.split_columns(left_ratio=0.51, gap=gap_x)
+                boxes["body"] = left_b
+                boxes["media"] = right_b
 
         # Iterative 2D AABB repulsion pass guarantees zero pairwise overlap
         order = [k for k in ("title", "body", "media", "footer") if k in boxes]
@@ -256,8 +275,14 @@ class GeometrySolver:
                         continue
                     moved = True
                     if ka == "body" and kb == "media":
-                        nl, nr = safe_body_full.split_columns(left_ratio=0.50, gap=gap_x)
-                        boxes["body"], boxes["media"] = nl, nr
+                        if wide_table:
+                            top_h = max(int(safe_body_full.cy * 0.35), 900000)
+                            tbl_y = safe_body_full.y + top_h + gap_y
+                            boxes["body"] = Box2D(safe_body_full.x, safe_body_full.y, safe_body_full.cx, top_h)
+                            boxes["media"] = Box2D(safe_body_full.x, tbl_y, safe_body_full.cx, max(400000, safe_footer.y - gap_y - tbl_y))
+                        else:
+                            nl, nr = safe_body_full.split_columns(left_ratio=0.50, gap=gap_x)
+                            boxes["body"], boxes["media"] = nl, nr
                     elif kb == "footer":
                         new_cy = max(250000, bb.y - gap_y - ba.y)
                         boxes[ka] = Box2D(ba.x, ba.y, ba.cx, new_cy)
@@ -476,11 +501,24 @@ class PptxCompiler:
 
     @classmethod
     def _build_table_el(cls, shape_id: int, box: Box2D, rows: list[list[str]], accent: RgbColor, bg: RgbColor) -> ET.Element:
-        clean_rows = [r[:6] for r in rows[:7] if r]
+        """Build native OOXML <a:tbl> conserving 100% of CSV columns (up to 10 cols) with proportional widths and adaptive font."""
+        clean_rows = [r[:10] for r in rows[:10] if r]
         ncols = max((len(r) for r in clean_rows), default=1)
-        col_w = max(400000, box.cx // ncols)
-        row_h = max(240000, min(420000, box.cy // max(1, len(clean_rows))))
+        # Weight column widths proportionally by max text length in each column
+        col_weights = []
+        for ci in range(ncols):
+            max_len = max((len(str(r[ci])) for r in clean_rows if ci < len(r)), default=4)
+            col_weights.append(max(6, min(26, max_len)))
+        total_w = float(sum(col_weights)) or 1.0
+        col_widths = [max(420000, int(box.cx * (w / total_w))) for w in col_weights]
+        # Re-normalize so sum(col_widths) == box.cx cleanly
+        diff_w = box.cx - sum(col_widths)
+        if col_widths:
+            col_widths[0] = max(420000, col_widths[0] + diff_w)
+
+        row_h = max(260000, min(460000, box.cy // max(1, len(clean_rows))))
         actual_h = min(box.cy, row_h * len(clean_rows))
+        tbl_font_pt = 10 if ncols >= 6 else (11 if ncols == 5 else 12)
 
         gf = ET.Element(_q(PML_NS, "graphicFrame"))
         nv = ET.SubElement(gf, _q(PML_NS, "nvGraphicFramePr"))
@@ -497,8 +535,8 @@ class PptxCompiler:
         tbl = ET.SubElement(gdata, _q(DML_NS, "tbl"))
         ET.SubElement(tbl, _q(DML_NS, "tblPr"), {"firstRow": "1", "bandRow": "1"})
         grid = ET.SubElement(tbl, _q(DML_NS, "tblGrid"))
-        for _ in range(ncols):
-            ET.SubElement(grid, _q(DML_NS, "gridCol"), {"w": str(col_w)})
+        for cw in col_widths:
+            ET.SubElement(grid, _q(DML_NS, "gridCol"), {"w": str(cw)})
 
         hdr_bg = accent if accent.contrast_against(RgbColor(255, 255, 255)) >= 4.5 else RgbColor(23, 55, 94)
         hdr_ink = RgbColor(255, 255, 255).enforce_wcag(hdr_bg, 4.5)
@@ -510,17 +548,137 @@ class PptxCompiler:
             for cell_txt in padded:
                 tc = ET.SubElement(tr, _q(DML_NS, "tc"))
                 tx = ET.SubElement(tc, _q(DML_NS, "txBody"))
-                ET.SubElement(tx, _q(DML_NS, "bodyPr"))
+                ET.SubElement(tx, _q(DML_NS, "bodyPr"), {"wrap": "square", "lIns": "45720", "rIns": "45720", "tIns": "27432", "bIns": "27432"})
                 ET.SubElement(tx, _q(DML_NS, "lstStyle"))
                 p = ET.SubElement(tx, _q(DML_NS, "p"))
                 run = ET.SubElement(p, _q(DML_NS, "r"))
-                run.append(cls._build_rpr(13, hdr_ink if r_idx == 0 else body_ink, bold=(r_idx == 0)))
+                run.append(cls._build_rpr(tbl_font_pt, hdr_ink if r_idx == 0 else body_ink, bold=(r_idx == 0)))
                 t = ET.SubElement(run, _q(DML_NS, "t"))
-                t.text = str(cell_txt)[:40]
-                tcpr = ET.SubElement(tc, _q(DML_NS, "tcPr"))
+                t.text = str(cell_txt)[:48]
+                tcpr = ET.SubElement(tc, _q(DML_NS, "tcPr"), {"anchor": "ctr"})
                 fill = ET.SubElement(tcpr, _q(DML_NS, "solidFill"))
                 cell_bg = hdr_bg if r_idx == 0 else (RgbColor(241, 245, 249) if r_idx % 2 == 1 else RgbColor(255, 255, 255))
                 ET.SubElement(fill, _q(DML_NS, "srgbClr"), {"val": cell_bg.to_hex()})
+        return gf
+
+    @classmethod
+    def _build_chart_xml(cls, chart_spec: dict[str, Any], accent: RgbColor) -> bytes:
+        """Build ISO/IEC 29500 native unit-homogeneous column chart XML (<c:chartSpace>)."""
+        title_txt = str(chart_spec.get("title") or "Quantitative Comparison")[:56]
+        unit_txt = str(chart_spec.get("unit") or "value")[:20]
+        series_name = str(chart_spec.get("series_name") or title_txt)[:36]
+        cats = [str(c)[:22] for c in (chart_spec.get("categories") or [])[:6]]
+        vals = [float(v) for v in (chart_spec.get("values") or [])[: len(cats)]]
+        bar_col = accent if accent.contrast_against(RgbColor(255, 255, 255)) >= 3.5 else RgbColor(29, 78, 216)
+
+        root = ET.Element(_q(CHART_NS, "chartSpace"))
+        ET.SubElement(root, _q(CHART_NS, "lang"), {"val": "en-US"})
+        ET.SubElement(root, _q(CHART_NS, "roundedCorners"), {"val": "0"})
+        chart = ET.SubElement(root, _q(CHART_NS, "chart"))
+
+        def add_title(parent: ET.Element, text: str, pt: int) -> None:
+            t_el = ET.SubElement(parent, _q(CHART_NS, "title"))
+            tx = ET.SubElement(t_el, _q(CHART_NS, "tx"))
+            rich = ET.SubElement(tx, _q(CHART_NS, "rich"))
+            ET.SubElement(rich, _q(DML_NS, "bodyPr"))
+            ET.SubElement(rich, _q(DML_NS, "lstStyle"))
+            p = ET.SubElement(rich, _q(DML_NS, "p"))
+            r = ET.SubElement(p, _q(DML_NS, "r"))
+            r.append(cls._build_rpr(pt, RgbColor(15, 23, 42), bold=True))
+            t = ET.SubElement(r, _q(DML_NS, "t"))
+            t.text = text
+            ET.SubElement(t_el, _q(CHART_NS, "overlay"), {"val": "0"})
+
+        add_title(chart, title_txt, 14)
+        ET.SubElement(chart, _q(CHART_NS, "autoTitleDeleted"), {"val": "0"})
+        plot = ET.SubElement(chart, _q(CHART_NS, "plotArea"))
+        ET.SubElement(plot, _q(CHART_NS, "layout"))
+
+        bar = ET.SubElement(plot, _q(CHART_NS, "barChart"))
+        ET.SubElement(bar, _q(CHART_NS, "barDir"), {"val": "col"})
+        ET.SubElement(bar, _q(CHART_NS, "grouping"), {"val": "clustered"})
+        ET.SubElement(bar, _q(CHART_NS, "varyColors"), {"val": "0"})
+
+        ser = ET.SubElement(bar, _q(CHART_NS, "ser"))
+        ET.SubElement(ser, _q(CHART_NS, "idx"), {"val": "0"})
+        ET.SubElement(ser, _q(CHART_NS, "order"), {"val": "0"})
+        stx = ET.SubElement(ser, _q(CHART_NS, "tx"))
+        ET.SubElement(stx, _q(CHART_NS, "v")).text = series_name
+        sppr = ET.SubElement(ser, _q(CHART_NS, "spPr"))
+        sf = ET.SubElement(sppr, _q(DML_NS, "solidFill"))
+        ET.SubElement(sf, _q(DML_NS, "srgbClr"), {"val": bar_col.to_hex()})
+
+        dlbls = ET.SubElement(ser, _q(CHART_NS, "dLbls"))
+        ET.SubElement(dlbls, _q(CHART_NS, "showLegendKey"), {"val": "0"})
+        ET.SubElement(dlbls, _q(CHART_NS, "showVal"), {"val": "1"})
+        ET.SubElement(dlbls, _q(CHART_NS, "showCatName"), {"val": "0"})
+        ET.SubElement(dlbls, _q(CHART_NS, "showSerName"), {"val": "0"})
+        ET.SubElement(dlbls, _q(CHART_NS, "showPercent"), {"val": "0"})
+
+        cat_el = ET.SubElement(ser, _q(CHART_NS, "cat"))
+        str_lit = ET.SubElement(cat_el, _q(CHART_NS, "strLit"))
+        ET.SubElement(str_lit, _q(CHART_NS, "ptCount"), {"val": str(len(cats))})
+        for i, cname in enumerate(cats):
+            pt_el = ET.SubElement(str_lit, _q(CHART_NS, "pt"), {"idx": str(i)})
+            ET.SubElement(pt_el, _q(CHART_NS, "v")).text = cname
+
+        val_el = ET.SubElement(ser, _q(CHART_NS, "val"))
+        num_lit = ET.SubElement(val_el, _q(CHART_NS, "numLit"))
+        ET.SubElement(num_lit, _q(CHART_NS, "formatCode")).text = "General"
+        ET.SubElement(num_lit, _q(CHART_NS, "ptCount"), {"val": str(len(vals))})
+        for i, vnum in enumerate(vals):
+            pt_el = ET.SubElement(num_lit, _q(CHART_NS, "pt"), {"idx": str(i)})
+            ET.SubElement(pt_el, _q(CHART_NS, "v")).text = f"{vnum:g}"
+
+        ET.SubElement(bar, _q(CHART_NS, "axId"), {"val": "1001"})
+        ET.SubElement(bar, _q(CHART_NS, "axId"), {"val": "1002"})
+
+        cat_ax = ET.SubElement(plot, _q(CHART_NS, "catAx"))
+        ET.SubElement(cat_ax, _q(CHART_NS, "axId"), {"val": "1001"})
+        c_sc = ET.SubElement(cat_ax, _q(CHART_NS, "scaling"))
+        ET.SubElement(c_sc, _q(CHART_NS, "orientation"), {"val": "minMax"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "delete"), {"val": "0"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "axPos"), {"val": "b"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "tickLblPos"), {"val": "nextTo"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "crossAx"), {"val": "1002"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "crosses"), {"val": "autoZero"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "auto"), {"val": "1"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "lblAlgn"), {"val": "ctr"})
+        ET.SubElement(cat_ax, _q(CHART_NS, "lblOffset"), {"val": "100"})
+
+        val_ax = ET.SubElement(plot, _q(CHART_NS, "valAx"))
+        ET.SubElement(val_ax, _q(CHART_NS, "axId"), {"val": "1002"})
+        v_sc = ET.SubElement(val_ax, _q(CHART_NS, "scaling"))
+        ET.SubElement(v_sc, _q(CHART_NS, "orientation"), {"val": "minMax"})
+        ET.SubElement(val_ax, _q(CHART_NS, "delete"), {"val": "0"})
+        ET.SubElement(val_ax, _q(CHART_NS, "axPos"), {"val": "l"})
+        ET.SubElement(val_ax, _q(CHART_NS, "majorGridlines"))
+        add_title(val_ax, unit_txt, 11)
+        ET.SubElement(val_ax, _q(CHART_NS, "numFmt"), {"formatCode": "General", "sourceLinked": "0"})
+        ET.SubElement(val_ax, _q(CHART_NS, "tickLblPos"), {"val": "nextTo"})
+        ET.SubElement(val_ax, _q(CHART_NS, "crossAx"), {"val": "1001"})
+        ET.SubElement(val_ax, _q(CHART_NS, "crosses"), {"val": "autoZero"})
+        ET.SubElement(val_ax, _q(CHART_NS, "crossBetween"), {"val": "between"})
+
+        leg = ET.SubElement(chart, _q(CHART_NS, "legend"))
+        ET.SubElement(leg, _q(CHART_NS, "legendPos"), {"val": "b"})
+        ET.SubElement(leg, _q(CHART_NS, "overlay"), {"val": "0"})
+        ET.SubElement(chart, _q(CHART_NS, "plotVisOnly"), {"val": "1"})
+        return _xml_bytes(root)
+
+    @staticmethod
+    def _build_chart_frame_el(shape_id: int, rel_id: str, box: Box2D, name: str) -> ET.Element:
+        gf = ET.Element(_q(PML_NS, "graphicFrame"))
+        nv = ET.SubElement(gf, _q(PML_NS, "nvGraphicFramePr"))
+        ET.SubElement(nv, _q(PML_NS, "cNvPr"), {"id": str(shape_id), "name": name})
+        ET.SubElement(nv, _q(PML_NS, "cNvGraphicFramePr"))
+        ET.SubElement(nv, _q(PML_NS, "nvPr"))
+        xfrm = ET.SubElement(gf, _q(PML_NS, "xfrm"))
+        ET.SubElement(xfrm, _q(DML_NS, "off"), {"x": str(box.x), "y": str(box.y)})
+        ET.SubElement(xfrm, _q(DML_NS, "ext"), {"cx": str(box.cx), "cy": str(box.cy)})
+        graphic = ET.SubElement(gf, _q(DML_NS, "graphic"))
+        gdata = ET.SubElement(graphic, _q(DML_NS, "graphicData"), {"uri": CHART_NS})
+        ET.SubElement(gdata, _q(CHART_NS, "chart"), {_q(REL_NS, "id"): rel_id})
         return gf
 
     @classmethod
@@ -795,10 +953,12 @@ class PptxCompiler:
         footer_ink = RgbColor(51, 65, 85).enforce_wcag(bg_rgb, 4.5)
 
         media_parts: dict[str, bytes] = {}
+        chart_parts: dict[str, bytes] = {}
         media_exts: set[str] = set()
         slide_parts: dict[str, bytes] = {}
         notes_parts: dict[str, bytes] = {}
         media_seq = 1
+        chart_seq = 1
         embedded_images = 0
 
         nm_candidates = sorted(k for k in base_parts if k.startswith("ppt/notesMasters/") and k.endswith(".xml"))
@@ -810,7 +970,14 @@ class PptxCompiler:
             ex = slide.get("exhibit") if isinstance(slide.get("exhibit"), dict) else {}
             img_path = cls._resolve_image_file(str(ex.get("image_file") or ""), input_dir, work_dir)
             table_rows = slide.get("table_rows") if isinstance(slide.get("table_rows"), list) else []
-            has_media = bool(img_path is not None or table_rows)
+            chart_spec = slide.get("chart_spec") if isinstance(slide.get("chart_spec"), dict) else None
+            # HARD SCIENTIFIC INTEGRITY GUARD: NEVER emit quantitative <c:chart> on schematic_diagram or method slides!
+            if role == "method" or str(ex.get("evidence_class") or "").lower() == "schematic_diagram":
+                chart_spec = None
+                slide["chart_spec"] = None
+            has_chart = bool(chart_spec and len(chart_spec.get("categories") or []) >= 2 and len(chart_spec.get("values") or []) >= 2)
+            is_wide_table = bool(table_rows and max((len(r) for r in table_rows if isinstance(r, list)), default=0) >= 5)
+            has_media = bool(img_path is not None or table_rows or has_chart)
 
             if role == "cover":
                 layout_part = tpl.recommended.get("cover") or tpl.layouts[0].part
@@ -838,6 +1005,7 @@ class PptxCompiler:
                 footer_box=raw_fbox,
                 has_media=has_media and role != "cover",
                 is_cover=(role == "cover"),
+                wide_table=is_wide_table and role != "cover",
             )
 
             full_title = str(slide.get("action_title") or f"Slide {idx}") + (
@@ -926,6 +1094,12 @@ class PptxCompiler:
                     rel_entries.append(("rId3", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", f"../media/{posixpath.basename(mname)}"))
                 elif table_rows:
                     stree.append(cls._build_table_el(5, solved["media"], table_rows, accent_rgb, bg_rgb))
+                elif has_chart and chart_spec is not None:
+                    cname = f"ppt/charts/chart{chart_seq}.xml"
+                    chart_parts[cname] = cls._build_chart_xml(chart_spec, accent_rgb)
+                    chart_seq += 1
+                    stree.append(cls._build_chart_frame_el(5, "rId3", solved["media"], f"QuantitativeChart{chart_seq - 1}"))
+                    rel_entries.append(("rId3", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart", f"../charts/{posixpath.basename(cname)}"))
 
             slide_parts[f"ppt/slides/slide{idx}.xml"] = _xml_bytes(sroot)
             slide_parts[f"ppt/slides/_rels/slide{idx}.xml.rels"] = cls._build_rels(rel_entries)
@@ -1011,6 +1185,8 @@ class PptxCompiler:
         for idx in range(1, len(slides) + 1):
             overrides.append((f"/ppt/slides/slide{idx}.xml", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"))
             overrides.append((f"/ppt/notesSlides/notesSlide{idx}.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"))
+        for cpart in sorted(chart_parts):
+            overrides.append((f"/{cpart}", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"))
         seen_ov: set[str] = set()
         for pname, ctype in overrides:
             if pname not in seen_ov:
@@ -1034,6 +1210,7 @@ class PptxCompiler:
         all_parts: dict[str, bytes] = {
             **base_parts,
             **media_parts,
+            **chart_parts,
             **slide_parts,
             **notes_parts,
             "[Content_Types].xml": _xml_bytes(ct, default_ns=CT_NS),

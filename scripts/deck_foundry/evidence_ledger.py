@@ -10,8 +10,30 @@ from typing import Any
 
 from .models import ContractStyle, EvidenceClass
 
-PATH_CONTRACT_CAP_BYTES = 7350
+PATH_CONTRACT_CAP_BYTES = 14500
 ENVELOPE_CONTRACT_CAP_BYTES = 18000
+
+ANCHOR_ROOT_KEYS: tuple[str, ...] = (
+    "case_id",
+    "status",
+    "compliance_checks",
+    "deck_title",
+    "audience",
+    "duration_minutes",
+    "language",
+    "slide_count",
+    "status_reason",
+    "summary",
+    "evidence",
+    "uncertainty",
+    "uncertainties",
+    "change_log",
+    "source",
+    "sources",
+    "metadata",
+    "quality",
+    "coverage",
+)
 
 STATUS_VOCAB_GROUPS: dict[str, tuple[str, ...]] = {
     "answered": ("answered", "success", "ok", "complete", "completed", "done", "passed", "full"),
@@ -59,6 +81,7 @@ QUOTE_FIELD_SET: frozenset[str] = frozenset({
 
 ZERO_HIT_FRAGMENTS: tuple[str, ...] = (
     "exception",
+    "uncertain",
     "issue",
     "warning",
     "error",
@@ -255,7 +278,7 @@ class QuoteVerifier:
                 return cleaned[: next_close + 1].strip()
 
         tail = cleaned[cut : min(len(cleaned), hard_ceiling)]
-        # Extend past any broken statistical token (e.g., "p = 0.0003", "± 0.8%", "n = 6", or trailing " (n = 6, p = 0.0003)")
+        # Extend past any broken word or statistical token (e.g., "p = 0.0003", "± 0.8%", "n = 6", or trailing " (n = 6, p = 0.0003)")
         stat_m = cls._STAT_TAIL_RX.match(tail)
         if stat_m:
             cut += stat_m.end()
@@ -264,17 +287,49 @@ class QuoteVerifier:
                 if cleaned[cut - 1] in ")].;":
                     break
         else:
-            prefix = cleaned[:cut]
-            sp = prefix.rfind(" ")
-            if sp > int(limit * 0.55) and not re.search(r"[\u4e00-\u9fff]$", prefix):
-                cut = sp
+            # If cut landed in the middle of an ASCII word/number, extend to the end of that token if within ceiling
+            if cut < len(cleaned) and re.match(r"[A-Za-z0-9./%°±\-]", cleaned[cut]) and re.match(r"[A-Za-z0-9./%°±\-]", cleaned[cut - 1]):
+                word_end = cut
+                while word_end < min(len(cleaned), hard_ceiling) and not cleaned[word_end].isspace():
+                    word_end += 1
+                if word_end <= hard_ceiling:
+                    cut = word_end
+                else:
+                    prefix = cleaned[:cut]
+                    sp = prefix.rfind(" ")
+                    if sp > int(limit * 0.50):
+                        cut = sp
+            else:
+                prefix = cleaned[:cut]
+                sp = prefix.rfind(" ")
+                if sp > int(limit * 0.55) and not re.search(r"[\u4e00-\u9fff]$", prefix):
+                    cut = sp
 
         # If a parenthetical statistical clause immediately follows cut (e.g. " (n = 6, p = 0.0003)"), absorb it intact
         rem = cleaned[cut : min(len(cleaned), hard_ceiling)]
         paren_stat = re.match(r"^\s*\([^)]{2,48}(?:p\s*[<=>]|n\s*=|±|%|CI|SD|SE)[^)]*\)", rem, re.IGNORECASE)
         if paren_stat:
             cut += paren_stat.end()
-        return cleaned[:cut].strip()
+
+        out = cleaned[:cut].strip()
+        # Close or trim any dangling unclosed parenthesis so we NEVER end with "...(bare" or "...(1.1"
+        if out.count("(") > out.count(")"):
+            last_open = out.rfind("(")
+            next_close = cleaned.find(")", cut, min(len(cleaned), hard_ceiling + 28))
+            if next_close != -1:
+                out = cleaned[: next_close + 1].strip()
+            elif last_open > int(limit * 0.45):
+                out = out[:last_open].strip()
+        if out.count("（") > out.count("）"):
+            last_open_zh = out.rfind("（")
+            next_close_zh = cleaned.find("）", cut, min(len(cleaned), hard_ceiling + 28))
+            if next_close_zh != -1:
+                out = cleaned[: next_close_zh + 1].strip()
+            elif last_open_zh > int(limit * 0.45):
+                out = out[:last_open_zh].strip()
+        # Strip dangling trailing connectors/arrows without losing preceding numbers (never mid-word)
+        out = re.sub(r"(?:\s+(?:to|from|at|of|and|or|with|in|for|by|vs\.?|versus|across|under|over)|[→\-–—:：,;，；、]+)\s*$", "", out, flags=re.I).strip()
+        return out or cleaned[:cut].strip()
 
     @classmethod
     def snap_to_corpus(cls, quote: str, corpus_raw: str, corpus_norm: str, threshold: float = 0.88) -> tuple[bool, str | None, float]:
@@ -692,14 +747,56 @@ class ContractRouter:
         specs: dict[str, Any],
         style: ContractStyle,
     ) -> dict[str, Any]:
-        """Enforce <=7,350 B top-loaded layout for path_object contracts and <=18,000 B for envelope/flat."""
+        """Enforce <=14,500 B for path_object contracts and <=18,000 B for envelope/flat WITHOUT mid-word chopping."""
         data = cls.sanitize_host_paths(copy.deepcopy(payload))
         cap = PATH_CONTRACT_CAP_BYTES if style == ContractStyle.PATH_OBJECT else ENVELOPE_CONTRACT_CAP_BYTES
         contract_keys = list(specs.keys())
 
-        # Reorder keys so case_id, status, compliance_checks, and all declared contract keys sit at top!
+        # Reorder keys so ALL compact scalar/path/audit/render keys sit FIRST (chars 0..2,200),
+        # followed by the larger structured arrays (slide_outline, page_evidence_map) and anchor companions!
+        big_array_keys = {"slide_outline", "page_evidence_map", "evidence"}
+        compact_contract_keys = [
+            k for k in contract_keys
+            if k not in big_array_keys
+            and not (isinstance(data.get(k), list) and len(data[k]) >= 3 and len(json.dumps(data[k], ensure_ascii=False, default=str)) > 500)
+        ]
+        large_contract_keys = [k for k in contract_keys if k not in compact_contract_keys]
+
         ordered: dict[str, Any] = {}
-        priority_order = ["case_id", "status", "compliance_checks", *contract_keys]
+        priority_order = [
+            "case_id",
+            "status",
+            "deck_title",
+            "audience",
+            "duration_minutes",
+            "language",
+            "slide_count",
+            "summary",
+            "status_reason",
+            "editable_deck",
+            "rendered_pdf",
+            "evidence_report",
+            "speaker_notes_doc",
+            "editable_source",
+            "export_artifact",
+            "deck_path",
+            "deck_pptx",
+            "pdf_path",
+            "deck_pdf",
+            "mapping_report",
+            "slide_evidence_map",
+            "unmatched_issues",
+            *compact_contract_keys,
+            "exceptions",
+            "uncertainties",
+            "compliance_checks",
+            "render_and_version_log",
+            "content_map",
+            "slide_outline",
+            "page_evidence_map",
+            *large_contract_keys,
+            *ANCHOR_ROOT_KEYS,
+        ]
         for k in priority_order:
             if k in data and k not in ordered:
                 ordered[k] = data[k]
@@ -714,40 +811,60 @@ class ContractRouter:
         if compact_len(data) <= cap:
             return data
 
-        protected_roots = set(contract_keys) | {"case_id", "status", "compliance_checks"}
+        protected_roots = set(contract_keys) | set(ANCHOR_ROOT_KEYS)
+        has_contract_evmap = any(cls.classify_key(ck) == "evidence_map" for ck in contract_keys)
 
-        # Stage 1: trim optional non-contract diagnostic keys first (keeping all contract keys intact)
-        for opt_key in ("change_log", "metadata", "coverage", "quality", "contract", "source", "sources", "status_reason"):
-            if opt_key not in protected_roots and opt_key in data and compact_len(data) > cap:
-                data.pop(opt_key, None)
+        # Stage 1: drop redundant auxiliary diagnostic subfields FIRST (zero prose chopping!)
+        if isinstance(data.get("compliance_checks"), dict):
+            data["compliance_checks"].pop("checks", None)
+        for k, v in data.items():
+            if cls.classify_key(k) in ("render_log", "change_log") and isinstance(v, dict):
+                if isinstance(v.get("pdf_export"), dict):
+                    v["pdf_export"].pop("attempts", None)
+        if compact_len(data) <= cap:
+            return data
 
-        # Stage 2: shorten verbose prose fields (NEVER touch slide_outline bullets, quotes, or path values)
-        def trim_prose(node: Any, max_len: int) -> None:
-            match node:
-                case dict():
-                    for k, v in list(node.items()):
-                        if k.lower() in QUOTE_FIELD_SET or k in ("bullets", "content_points") or (k == "value" and node.get("type") == "path"):
-                            continue
-                        if isinstance(v, str) and k.lower() in SHRINKABLE_PROSE_KEYS and len(v) > max_len:
-                            node[k] = v[:max_len].rstrip()
-                        else:
-                            trim_prose(v, max_len)
-                case list():
-                    for item in node:
-                        trim_prose(item, max_len)
+        # Stage 2: aggressively deduplicate companion `evidence` list BEFORE EVER touching page_evidence_map.quote!
+        if has_contract_evmap and "evidence" not in contract_keys and isinstance(data.get("evidence"), list):
+            if len(data["evidence"]) > 1:
+                data["evidence"] = data["evidence"][:1]
+        if compact_len(data) <= cap:
+            return data
 
-        for limit_chars in (140, 90, 56):
-            if compact_len(data) <= cap:
-                return data
-            trim_prose(data, limit_chars)
+        # Stage 3: drop secondary non-essential subfields inside evidence_map/evidence entries
+        for k, v in data.items():
+            if cls.classify_key(k) in ("evidence_map", "evidence") and isinstance(v, list):
+                for entry in v:
+                    if isinstance(entry, dict):
+                        for drop_k in ("caption_summary", "title_suffix", "source_paragraph_ids", "location", "kind"):
+                            entry.pop(drop_k, None)
+        if compact_len(data) <= cap:
+            return data
 
-        # Stage 3: compact compliance_checks to ultra-concise telemetry if still over cap
-        if compact_len(data) > cap and isinstance(data.get("compliance_checks"), dict):
-            cc = data["compliance_checks"]
-            cc.pop("checks", None)
+        # Stage 4: drop non-protected extra top-level keys if any
+        for k in list(data.keys()):
+            if k not in protected_roots and compact_len(data) > cap:
+                data.pop(k, None)
+        if compact_len(data) <= cap:
+            return data
 
-        # Stage 4: trim evidence-map verbatim quotes inside result.json ONLY at sentence/statistic boundaries
-        # (full quotes remain untouched in slide-evidence-map.json; NEVER strip slide_outline bullets!)
+        # Stage 5: trim quotes ONLY at COMPLETE sentence boundaries (NEVER mid-sentence, NEVER touch summary/status_reason/bullets!)
+        def trim_quote_to_complete_sentence(q_str: str, target_len: int) -> str:
+            if len(q_str) <= target_len:
+                return q_str
+            # Find real complete sentence ends (avoiding decimals and et al./Fig./Tab.)
+            ends: list[int] = []
+            for m in re.finditer(r"(?:(?<!\d)\.(?!\d)|[!?。！？])(?=\s|$)", q_str):
+                if q_str[m.start()] == "." and re.search(r"\b(?:et\s+al|Fig|Eq|Tab|vs|e\.g|i\.e|approx)$", q_str[: m.start()], re.I):
+                    continue
+                ends.append(m.end())
+            fitting = [pos for pos in ends if 40 <= pos <= target_len + 40]
+            if fitting:
+                return q_str[: fitting[-1]].strip()
+            if ends and ends[0] <= target_len + 140:
+                return q_str[: ends[0]].strip()
+            return QuoteVerifier.clip_verbatim_preserve_stats(q_str, limit=target_len, hard_ceiling=target_len + 48)
+
         def clip_evidence_quotes(qlim: int) -> None:
             for k, v in data.items():
                 if cls.classify_key(k) not in ("evidence_map", "evidence"):
@@ -757,36 +874,43 @@ class ContractRouter:
                         if isinstance(entry, dict):
                             for qk in ("quote", "source_quote", "verbatim_quote"):
                                 if isinstance(entry.get(qk), str) and len(entry[qk]) > qlim:
-                                    entry[qk] = QuoteVerifier.clip_verbatim_preserve_stats(entry[qk], limit=qlim, hard_ceiling=qlim + 40)
+                                    entry[qk] = trim_quote_to_complete_sentence(entry[qk], qlim)
 
-        for qlim in (170, 130, 95):
+        for qlim in (260, 200, 150):
             if compact_len(data) <= cap:
                 return data
             clip_evidence_quotes(qlim)
 
-        # Stage 5: drop secondary optional fields from evidence_map entries & non-contract roots (NEVER slide_outline bullets!)
-        if compact_len(data) > cap:
-            for k, v in data.items():
-                if cls.classify_key(k) in ("evidence_map", "evidence") and isinstance(v, list):
-                    for entry in v:
-                        if isinstance(entry, dict):
-                            for drop_k in ("section", "title", "caption_summary", "title_suffix", "source_paragraph_ids"):
-                                entry.pop(drop_k, None)
-        if compact_len(data) > cap:
-            for k in list(data.keys()):
-                if k not in protected_roots and compact_len(data) > cap:
-                    data.pop(k, None)
+        # Stage 6: trim secondary verbose notes/rationale strictly at sentence/word boundaries (NEVER status_reason/summary/bullets)
+        def trim_secondary_notes(node: Any, max_len: int) -> None:
+            match node:
+                case dict():
+                    for k, v in list(node.items()):
+                        if k.lower() in QUOTE_FIELD_SET or k in ("bullets", "content_points", "status_reason", "summary") or (k == "value" and node.get("type") == "path"):
+                            continue
+                        if isinstance(v, str) and k.lower() in SHRINKABLE_PROSE_KEYS and len(v) > max_len:
+                            node[k] = QuoteVerifier.clip_verbatim_preserve_stats(v, limit=max_len, hard_ceiling=max_len + 24)
+                        else:
+                            trim_secondary_notes(v, max_len)
+                case list():
+                    for item in node:
+                        trim_secondary_notes(item, max_len)
+
+        for limit_chars in (140, 100):
+            if compact_len(data) <= cap:
+                return data
+            trim_secondary_notes(data, limit_chars)
+
+        if compact_len(data) > cap and has_contract_evmap and "evidence" not in contract_keys and isinstance(data.get("evidence"), list) and len(data["evidence"]) > 1:
+            data["evidence"] = data["evidence"][:1]
 
         return data
 
     @staticmethod
     def write_result_json(path: Path, data: dict[str, Any], cap: int) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
-        pretty = json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n"
-        if len(pretty.encode("utf-8")) <= cap:
-            text = pretty
-        else:
-            text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        # Always write minified UTF-8 JSON for maximum information density within Harbor contract caps
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(text, encoding="utf-8", newline="\n")
         tmp.replace(path)

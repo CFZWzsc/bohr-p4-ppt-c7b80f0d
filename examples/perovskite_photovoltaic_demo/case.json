@@ -1,0 +1,48 @@
+{
+  "case_id": "demo-perovskite-sam-2026",
+  "domain": "photovoltaics_device_physics",
+  "audience": "Photovoltaic Specialists Conference 10-minute oral talk",
+  "duration_minutes": 10,
+  "min_slides": 6,
+  "max_slides": 8,
+  "language": "zh",
+  "task_instruction": "将同目录钙钛矿太阳能电池自组装单分子层（Me-4PACz）LaTeX 论文与器件实测 CSV 整理为 6-8 页可编辑学术汇报 PPT，要求首轮产出原生表格、同量纲图表、页级证据映射与紧凑 result.json。",
+  "output_contract": {
+    "editable_source": {
+      "type": "path",
+      "value": "deck.pptx"
+    },
+    "export_artifact": {
+      "type": "path",
+      "value": "deck.pdf"
+    },
+    "evidence_report": {
+      "type": "path",
+      "value": "slide-evidence-report.md"
+    },
+    "slide_outline": {
+      "type": "array",
+      "description": "Ordered assertion-evidence slide outline"
+    },
+    "page_evidence_map": {
+      "type": "array",
+      "description": "Per-slide traceability mapping with verbatim quotes"
+    },
+    "render_and_version_log": {
+      "type": "object",
+      "description": "OOXML inheritance, native table/chart count, geometry, and SHA-256 log"
+    },
+    "compliance_checks": {
+      "type": "object",
+      "description": "C01-C11 export checks and honest manual review state"
+    },
+    "exceptions": {
+      "type": "array",
+      "description": "Unresolved issues (empty array when clean)"
+    },
+    "status": "answered|partial|insufficient_evidence|input_error"
+  },
+  "evaluation": {
+    "mode": "offline_synthetic_demo"
+  }
+}

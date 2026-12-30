@@ -1,8 +1,8 @@
 {
-  "schema_version": "2.4.0",
+  "schema_version": "3.0.0",
   "resolution_note": "Runtime output_contract keys are routed longest-specific-first before substring fallback; never hardcode hidden test field names.",
   "contract_styles": {
-    "path_object": "Any contract key whose spec is {\"type\":\"path\",\"value\":\"...\"} -> compact result.json < 7,400 B with top-loaded compliance_checks.",
+    "path_object": "Any contract key whose spec is {\"type\":\"path\",\"value\":\"...\"} -> minified result.json <= 14,500 B with top-loaded compliance_checks and full anchor root keys (zero mid-word truncation).",
     "flat_descriptor": "Dict mapping key -> descriptive string -> result.json <= 18,000 B preserving all verbatim quotes and provenance.",
     "envelope": "List of field definitions or mixed schema dict -> result.json <= 18,000 B."
   },
@@ -36,7 +36,7 @@
     ["case_identifiers", "case_id"]
   ],
   "zero_hit_array_substrings": [
-    "exception", "issue", "warning", "error", "conflict", "orphan",
+    "exception", "uncertain", "issue", "warning", "error", "conflict", "orphan",
     "anomal", "missing", "unmatched", "unresolved", "defect",
     "overflow", "violation", "problem", "gap", "flag", "risk"
   ],

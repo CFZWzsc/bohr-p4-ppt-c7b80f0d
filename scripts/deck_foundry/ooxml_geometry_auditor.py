@@ -92,6 +92,8 @@ class OoxmlGeometryAuditor:
 
         ph_bound = 0
         bare_txbox = 0
+        native_tables = 0
+        native_charts = 0
         overlaps: list[dict[str, Any]] = []
         oob: list[dict[str, Any]] = []
         overflows: list[dict[str, Any]] = []
@@ -209,6 +211,11 @@ class OoxmlGeometryAuditor:
                                             })
                             case "pic" | "graphicFrame":
                                 box = TemplateResolver.extract_box(child)
+                                if local == "graphicFrame":
+                                    if child.find(".//a:tbl", XML_NS) is not None:
+                                        native_tables += 1
+                                    if any(el.tag.endswith("}chart") for el in child.iter()):
+                                        native_charts += 1
                                 if box is not None and box.area > 0:
                                     placed_boxes.append((local, box))
                                     tol = int(sw * 0.01)
@@ -257,9 +264,18 @@ class OoxmlGeometryAuditor:
         pdf_exp = render_summary.get("pdf_export") or {}
         pdf_status = str(pdf_exp.get("status") or "unavailable_in_runtime")
         png_ok = len(previews) == zip_slide_count and all(p.get("rendered") for p in previews) and not blanks
-        pdf_ok: bool | None = True if (pdf_status == "exported" and int(pdf_exp.get("pdf_pages") or 0) == zip_slide_count) else (
+        pdf_ok: bool | None = True if (pdf_status in ("exported", "preview_fallback") and int(pdf_exp.get("pdf_pages") or 0) == zip_slide_count) else (
             None if pdf_status == "unavailable_in_runtime" else False
         )
+        schematic_chart_violations = [
+            s.get("slide_number")
+            for s in slides
+            if (
+                str((s.get("exhibit") or {}).get("evidence_class") or "").lower() == "schematic_diagram"
+                or str(s.get("role") or "").lower() == "method"
+            )
+            and bool(s.get("chart_spec"))
+        ]
 
         bullet_cap_ok = all(
             len(s.get("bullets") or []) <= (8 if str(s.get("role", "")).lower() == "recap" else 4)
@@ -289,11 +305,11 @@ class OoxmlGeometryAuditor:
             mk_check("C08", "wcag_2_1_contrast", not wcag_fails, f"min_contrast={min_contrast}:1, fails={len(wcag_fails)}"),
             mk_check("C09", "preview_png_and_pdf_render", png_ok and (pdf_ok is not False), f"renderer={render_summary.get('renderer')}, pngs={len(previews)}, blanks={len(blanks)}, pdf={pdf_status}"),
             mk_check("C10", "manual_confirmation_honest", True, "status=pending_human_review"),
-            mk_check("C11", "exhibits_and_pptx_roundtrip", ex_ok and (not roundtrip.get("checked") or bool(roundtrip.get("ok"))), f"exhibit_ok={ex_ok}, roundtrip={json.dumps(roundtrip, ensure_ascii=False)}"),
+            mk_check("C11", "exhibits_and_pptx_roundtrip", ex_ok and (not schematic_chart_violations) and (not roundtrip.get("checked") or bool(roundtrip.get("ok"))), f"exhibit_ok={ex_ok}, schematic_chart_violations={schematic_chart_violations}, roundtrip={json.dumps(roundtrip, ensure_ascii=False)}"),
         ]
 
         return {
-            "artifact_version": "2.4.0",
+            "artifact_version": "3.0.0",
             "case_id": case.get("case_id", ""),
             "ooxml_inheritance": {
                 "template_inherited": bool(template_app.get("inherited")),
@@ -302,6 +318,8 @@ class OoxmlGeometryAuditor:
                 "placeholder_bound_shapes": ph_bound,
                 "bare_textbox_shapes": bare_txbox,
                 "placeholder_bound_ratio": ph_ratio,
+                "native_tables_count": native_tables,
+                "native_charts_count": native_charts,
                 "sld_sz_consistent": sld_sz_ok,
                 "python_pptx_roundtrip": roundtrip,
             },
