@@ -133,7 +133,7 @@ class TypographyEngine:
             is_wide_tbl = bool(t_rows and max((len(r) for r in t_rows if isinstance(r, list)), default=0) >= 5)
             has_right_panel = bool((not is_wide_tbl) and (ex.get("image_file") or t_rows or slide.get("chart_spec")))
             if is_wide_tbl:
-                eff_box = Box2D(body_box.x, body_box.y, body_box.cx, int(body_box.cy * 0.40))
+                eff_box = Box2D(body_box.x, body_box.y, body_box.cx, int(body_box.cy * 0.46))
             elif has_right_panel:
                 eff_box = body_box.split_columns(0.50)[0]
             else:
@@ -253,9 +253,9 @@ class GeometrySolver:
         if has_media:
             if wide_table:
                 # Full-width stacked layout for >=5-column CSV tables so 100% of columns fit with zero collision!
-                top_h = max(int(safe_body_full.cy * 0.37), int(slide_h * 0.21))
+                top_h = max(int(safe_body_full.cy * 0.45), int(slide_h * 0.25))
                 tbl_y = safe_body_full.y + top_h + gap_y
-                tbl_h = max(int(slide_h * 0.24), safe_body_full.bottom - tbl_y)
+                tbl_h = max(int(slide_h * 0.22), safe_body_full.bottom - tbl_y)
                 boxes["body"] = Box2D(safe_body_full.x, safe_body_full.y, safe_body_full.cx, top_h)
                 boxes["media"] = Box2D(safe_body_full.x, tbl_y, safe_body_full.cx, tbl_h)
             else:
@@ -392,7 +392,7 @@ class PptxCompiler:
         if not name:
             return None
         for cand in (
-            work_dir / "extracted_figures" / name,
+            work_dir / "pc7b_figures" / name,
             input_dir / name,
             input_dir / "figures" / name,
             Path(name),
@@ -1022,6 +1022,18 @@ class PptxCompiler:
             else:
                 b_pt, _ = TypographyEngine.choose_font_size(bullets or [""], solved["body"], FONT_LADDER_PT)
                 body_lines = bullets or [full_title]
+                if is_wide_table and "media" in solved:
+                    est_b_pt = TypographyEngine.estimate_block_height_pt(body_lines, solved["body"].width_pt, float(max(MIN_BODY_PT, b_pt)))
+                    if est_b_pt > solved["body"].height_pt * 0.94:
+                        gap_emu = int(slide_h * 0.022)
+                        min_tbl_emu = max(1350000, min(2000000, len(table_rows) * 320000))
+                        avail_total = solved["footer"].y - gap_emu - solved["body"].y
+                        want_body = int(est_b_pt * 1.06 * 12700.0)
+                        new_body_cy = max(solved["body"].cy, min(want_body, avail_total - min_tbl_emu - gap_emu))
+                        new_tbl_y = solved["body"].y + new_body_cy + gap_emu
+                        new_tbl_cy = max(900000, solved["footer"].y - gap_emu - new_tbl_y)
+                        solved["body"] = Box2D(solved["body"].x, solved["body"].y, solved["body"].cx, new_body_cy)
+                        solved["media"] = Box2D(solved["media"].x, new_tbl_y, solved["media"].cx, new_tbl_cy)
 
             pv = slide.get("provenance") if isinstance(slide.get("provenance"), dict) else {}
             pids = ",".join(pv.get("paragraph_ids") or []) or "N/A"
@@ -1240,12 +1252,16 @@ class PptxCompiler:
                 "template_mode": "external_inherited" if inherited else "builtin_placeholder_master",
                 "fallback_reason": fallback_reason or None,
                 "source_template": template_desc.as_dict() if template_desc else None,
+                "master_xml_sha256": deck_probe.master_xml_sha256,
+                "theme_xml_sha256": deck_probe.theme_xml_sha256,
                 "deck": {
                     "file": out_pptx.name,
                     "slide_size_emu": {"cx": slide_w, "cy": slide_h},
                     "readable": deck_probe.readable,
                     "slide_masters": list(deck_probe.master_parts),
                     "slide_layouts_count": len(deck_probe.layouts),
+                    "master_xml_sha256": deck_probe.master_xml_sha256,
+                    "theme_xml_sha256": deck_probe.theme_xml_sha256,
                     "slides_written": len(slides),
                 },
             },

@@ -4,9 +4,9 @@
 
 学术评审复核证据时，常直接在原论文中搜索 `quote` 字符串。因此所有显式引文字段（`quote`、`source_quote`、`verbatim_quote`、`evidence_quote`、`exact_quote`、`paper_quote`）必须遵守三条硬规则：
 
-1. **原文连续子串**：必须逐字出自 `/app/work/evidence_ledger.txt`，禁止改写、翻译、跨段拼凑或插入省略号 `...`。
+1. **原文连续子串**：必须逐字出自 `/app/work/pc7b_evidence_ledger.txt`（及 `/app/work/pc7b_chunk_01.md`），禁止改写、翻译、跨段拼凑或插入省略号 `...`。
 2. **统计尾保护（Statistic-Safe Clipping）**：截短超长段落时优先落于完整句末标点；若需在句内截断，`scripts/deck_foundry/evidence_ledger.py` 中的 `QuoteVerifier.clip_verbatim_preserve_stats` 会向后完整保留正在扫描的数字、单位、`±` 误差区间、`n = ...` 样本量与 `p = 0.0003` 等显著性统计尾，绝不在统计量中间腰斩。
-3. **非破坏回正**：`--autofix` 阶段会对标点全半角或连续空白轻微漂移（相似度 `>= 0.88`）的显式引文自动对齐为原文逐字子串，绝不覆盖语义结论。
+3. **非破坏回正**：`build-finalize` 阶段会对标点全半角或连续空白轻微漂移（相似度 `>= 0.86`）的显式引文自动对齐为原文逐字子串，绝不覆盖语义结论。
 
 ## 2. 四类图表严格边界与零误报核验
 

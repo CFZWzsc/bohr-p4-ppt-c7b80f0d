@@ -192,6 +192,8 @@ class TemplateDescriptor:
     notes_w: int = 6858000
     notes_h: int = 9144000
     theme_part: str = ""
+    theme_xml_sha256: str = ""
+    master_xml_sha256: str = ""
     theme_fonts: dict[str, str] = field(default_factory=dict)
     theme_colors: dict[str, str] = field(default_factory=dict)
     master_parts: tuple[str, ...] = ()
@@ -214,6 +216,8 @@ class TemplateDescriptor:
             "slide_size_in": [round(self.slide_w / EMU_PER_INCH, 3), round(self.slide_h / EMU_PER_INCH, 3)],
             "notes_size_emu": {"cx": self.notes_w, "cy": self.notes_h},
             "theme_part": self.theme_part,
+            "theme_xml_sha256": self.theme_xml_sha256,
+            "master_xml_sha256": self.master_xml_sha256,
             "theme_fonts": dict(self.theme_fonts),
             "theme_colours": dict(self.theme_colors),
             "slide_masters": list(self.master_parts),

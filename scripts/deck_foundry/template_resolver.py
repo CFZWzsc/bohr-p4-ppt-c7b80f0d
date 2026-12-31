@@ -1,6 +1,7 @@
 """Read-only PresentationML (.pptx/.potx) 3-layer master/layout/theme inspector."""
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 import xml.etree.ElementTree as ET
@@ -225,9 +226,12 @@ class TemplateResolver:
 
                 themes = sorted(m for m in members if m.startswith("ppt/theme/") and m.endswith(".xml"))
                 theme_part = themes[0] if themes else ""
-                t_fonts, t_colors = cls._parse_theme(zf.read(theme_part)) if theme_part else ({}, {})
+                theme_blob = zf.read(theme_part) if theme_part else b""
+                theme_xml_sha256 = hashlib.sha256(theme_blob).hexdigest() if theme_blob else ""
+                t_fonts, t_colors = cls._parse_theme(theme_blob) if theme_blob else ({}, {})
 
                 masters = tuple(sorted(m for m in members if cls._MASTER_RX.match(m)))
+                master_xml_sha256 = hashlib.sha256(zf.read(masters[0])).hexdigest() if masters else ""
                 master_slots: dict[str, list[PlaceholderSlot]] = {}
                 master_clrmaps: dict[str, dict[str, str]] = {}
                 for mp in masters:
@@ -284,6 +288,8 @@ class TemplateResolver:
                     notes_w=nw,
                     notes_h=nh,
                     theme_part=theme_part,
+                    theme_xml_sha256=theme_xml_sha256,
+                    master_xml_sha256=master_xml_sha256,
                     theme_fonts=t_fonts,
                     theme_colors=t_colors,
                     master_parts=masters,

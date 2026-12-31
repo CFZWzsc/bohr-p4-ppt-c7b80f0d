@@ -309,12 +309,14 @@ class OoxmlGeometryAuditor:
         ]
 
         return {
-            "artifact_version": "3.0.0",
+            "artifact_version": "4.0.0",
             "case_id": case.get("case_id", ""),
             "ooxml_inheritance": {
                 "template_inherited": bool(template_app.get("inherited")),
                 "template_source": template_app.get("template"),
                 "fallback_reason": template_app.get("fallback_reason"),
+                "master_xml_sha256": desc.master_xml_sha256,
+                "theme_xml_sha256": desc.theme_xml_sha256,
                 "placeholder_bound_shapes": ph_bound,
                 "bare_textbox_shapes": bare_txbox,
                 "placeholder_bound_ratio": ph_ratio,

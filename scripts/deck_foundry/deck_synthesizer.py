@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .evidence_ledger import ExhibitValidator, QuoteVerifier
@@ -881,7 +883,7 @@ class DeterministicDeckSynthesizer:
                 else:
                     title = f"研究空白与核心痛点：{t_core}制约高负载稳定运行"
                 bullets: list[str] = []
-                b1_parts = [p for p in ("、".join(fail_c[:3]), "关键实测阈值：" + "、".join(fail_m[:4]) if fail_m else "", "涉及体系：" + " / ".join(fail_f) if fail_f else "") if p]
+                b1_parts = [p for p in ("、".join(fail_c[:3]), "背景性能瓶颈指标：" + "、".join(fail_m[:4]) if fail_m else "", "涉及体系：" + " / ".join(fail_f) if fail_f else "") if p]
                 bullets.append(f"性能瓶颈：{'；'.join(b1_parts) or m_str}")
                 if prior_sents:
                     pt = " ".join(prior_sents)
@@ -1453,10 +1455,10 @@ class DeterministicDeckSynthesizer:
 
             ncols_t = len(full_table_rows[0]) if full_table_rows else 0
             if constraints.language == "zh":
-                suf_t = f"（{ex_id_t} 全量 {ncols_t} 列）" if (ex_id_t and ncols_t) else (f"（{ex_id_t}）" if ex_id_t else "")
-                t_title = f"多组定量指标全量对比：目标方案全面领先对照组{suf_t}"
+                suf_t = f"（{ex_id_t}）" if ex_id_t else ""
+                t_title = f"多组定量指标横向对照：本文方案全面领先对照组{suf_t}"
             else:
-                t_title = f"Full Quantitative Comparison Across All {ncols_t} Metrics ({ex_id_t})" if ncols_t else f"Quantitative Comparison ({ex_id_t})"
+                t_title = f"Quantitative Benchmark Across Experimental Groups ({ex_id_t})" if ex_id_t else "Quantitative Benchmark Across Experimental Groups"
 
             csv_has_prior = any("prior" in str(r).lower() for r in (first_csv["rows"][1:] if first_csv else []))
             slides.append(
@@ -1520,8 +1522,8 @@ class DeterministicDeckSynthesizer:
             if abl_chart:
                 chart_idx += 1
             abl_has_prior = bool(abl_chart and any("prior" in str(c).lower() for c in (abl_chart.get("categories") or [])))
-            abl_ex_id = ex_table["exhibit_id"] if ex_table else (ex_experimental["exhibit_id"] if ex_experimental else (str(first_csv["file"]) if first_csv else ""))
-            abl_ex_cls = EvidenceClass.EXPERIMENTAL.value if abl_ex_id else ""
+            abl_ex_id = ex_experimental["exhibit_id"] if ex_experimental else (ex_table["exhibit_id"] if ex_table else (str(first_csv["file"]) if first_csv else ""))
+            abl_ex_cls = EvidenceClass.EXPERIMENTAL.value if (ex_experimental and abl_ex_id) else (EvidenceClass.DATA_TABLE.value if abl_ex_id else "")
             abl_txt = " ".join(abl_sents)
             abl_p_tags = [
                 st for st in ScientificFactExtractor.extract_stats(f"{abl_txt} {results_raw}")
@@ -1793,3 +1795,483 @@ class DeterministicDeckSynthesizer:
 
         merged["ghost_deck_arc"] = [str(s.get("action_title") or "") for s in slides_list]
         return merged, stats
+
+
+class SplitTurnPlanAssembler:
+    """Ingests Turn-3A (/app/work/pc7b_slide_slots.json) + Turn-3B (/app/work/pc7b_speaker_notes.md) with hard scientific guards."""
+
+    _NOTE_HEAD_RX = re.compile(r"(?m)^#{1,3}\s*(?:Slide|Page|第|S)\s*(\d+)\b[^\n]*$", re.IGNORECASE)
+    _FENCE_JSON_RX = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n```\s*$", re.S | re.IGNORECASE)
+    _ROLE_MAP: dict[str, str] = {
+        "cover": "cover",
+        "title": "cover",
+        "problem": "problem",
+        "gap": "problem",
+        "background": "problem",
+        "motivation": "problem",
+        "method": "method",
+        "methods": "method",
+        "protocol": "method",
+        "schematic": "method",
+        "evidence": "evidence",
+        "result": "evidence",
+        "results": "evidence",
+        "experimental_result": "evidence",
+        "experimental_results": "evidence",
+        "data_table": "evidence",
+        "table": "evidence",
+        "ablation": "ablation",
+        "limitations": "limitations",
+        "limitation": "limitations",
+        "boundary": "limitations",
+        "conclusion": "conclusion",
+        "conclusions": "conclusion",
+        "outlook": "conclusion",
+        "recap": "recap",
+    }
+    _FORBIDDEN_NOTE_GLITCHES: tuple[tuple[str, str], ...] = (
+        ("experimental_result（原理示意图", "experimental_result（本文实测数据"),
+        ("data_table（原理示意图", "data_table（全列定量对照表"),
+        ("prior_work_baseline（原理示意图", "prior_work_baseline（前人文献基线"),
+    )
+    _FORBIDDEN_RESIDUE_TOKENS: tuple[str, ...] = (
+        "【待精译锚点】",
+        "baseline_scaffold",
+        "No defect-driven entries",
+        "judgement_pending",
+        "in_progress",
+    )
+
+    @classmethod
+    def parse_speaker_notes_md(cls, notes_path: Path) -> dict[int, str]:
+        """Parse ## Slide 1 .. ## Slide N markdown notes cleanly."""
+        if not notes_path.is_file():
+            return {}
+        try:
+            raw = notes_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError:
+            return {}
+        if not raw:
+            return {}
+        matches = list(cls._NOTE_HEAD_RX.finditer(raw))
+        if not matches:
+            return {}
+        notes_map: dict[int, str] = {}
+        for idx, m in enumerate(matches):
+            try:
+                sno = int(m.group(1))
+            except ValueError:
+                continue
+            start = m.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+            body = raw[start:end].strip()
+            body = re.sub(r"\n{3,}", "\n\n", body)
+            for bad, good in cls._FORBIDDEN_NOTE_GLITCHES:
+                body = body.replace(bad, good)
+            if len(body) >= 12:
+                notes_map[sno] = body[:1500]
+        return notes_map
+
+    @classmethod
+    def load_slide_slots(cls, slots_path: Path) -> tuple[str, dict[str, Any] | None]:
+        """Load Step-2 refinement JSON (/app/work/pc7b_slide_slots.json) -> (absent|empty|corrupt|valid|valid_patch, obj|None)."""
+        if not slots_path.is_file():
+            return "absent", None
+        try:
+            raw = slots_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return "corrupt", None
+        cleaned = raw.strip()
+        if not cleaned:
+            return "empty", None
+        fm = cls._FENCE_JSON_RX.match(cleaned)
+        if fm:
+            cleaned = fm.group(1).strip()
+        try:
+            obj = json.loads(cleaned)
+        except Exception:
+            return "corrupt", None
+        if not isinstance(obj, dict) or not obj:
+            return "corrupt", None
+        raw_slides = obj.get("slides")
+        if isinstance(raw_slides, list):
+            valid_items = [s for s in raw_slides if isinstance(s, dict)]
+            if len(valid_items) >= 4 and not obj.get("patch_mode"):
+                return "valid", obj
+            if 1 <= len(valid_items) < 4 or (len(valid_items) >= 1 and obj.get("patch_mode")):
+                return "valid_patch", obj
+        has_top_patch = any(
+            bool(obj.get(k)) for k in ("deck_title", "subtitle", "summary", "uncertainties", "unresolved_issues", "exceptions")
+        )
+        if has_top_patch:
+            return "valid_patch", obj
+        return "corrupt", None
+
+    @classmethod
+    def _sanitize_structured_items(cls, raw_items: Any) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        if not isinstance(raw_items, list):
+            return out
+        for it in raw_items[:8]:
+            if isinstance(it, dict):
+                kind = str(it.get("kind") or "scope_boundary").strip()
+                item = str(it.get("item") or "study_scope").strip()
+                detail = str(it.get("detail") or "").strip()
+                resolution = str(it.get("resolution") or "Disclosed honestly; excluded from extrapolation.").strip()
+                blob = f"{kind} {item} {detail}"
+                if not detail or any(tok in blob for tok in cls._FORBIDDEN_RESIDUE_TOKENS):
+                    continue
+                out.append({"kind": kind[:48], "item": item[:80], "detail": detail[:240], "resolution": resolution[:180]})
+            elif isinstance(it, str) and len(it.strip()) >= 8:
+                s = it.strip()
+                if any(tok in s for tok in cls._FORBIDDEN_RESIDUE_TOKENS):
+                    continue
+                out.append({"kind": "scope_boundary", "item": "study_scope", "detail": s[:240], "resolution": "Disclosed honestly."})
+        return out
+
+    @classmethod
+    def assemble_from_split_turn(
+        cls,
+        *,
+        intake: dict[str, Any],
+        slots_path: Path,
+        notes_path: Path,
+        corpus_raw: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Assemble final slide blueprint from Step-2 single refinement JSON (+ optional notes .md) with lossless fallback."""
+        notes_map = cls.parse_speaker_notes_md(notes_path)
+        slots_state, slots_obj = cls.load_slide_slots(slots_path)
+
+        if slots_state == "valid_patch" and slots_obj is not None:
+            base_plan = DeterministicDeckSynthesizer.build_blueprint(intake)
+            merged, ov_stats = DeterministicDeckSynthesizer.merge_overlay(base_plan, slots_obj, corpus_raw)
+            notes_applied_md = 0
+            for sl in merged.get("slides") or []:
+                sno = int(sl.get("slide_number") or 0)
+                if sno in notes_map:
+                    sl["speaker_notes"] = notes_map[sno]
+                    notes_applied_md += 1
+            agent_unc = cls._sanitize_structured_items(slots_obj.get("uncertainties") or slots_obj.get("unresolved_issues"))
+            agent_exc = cls._sanitize_structured_items(slots_obj.get("exceptions"))
+            if agent_unc:
+                merged["agent_uncertainties"] = agent_unc
+            if agent_exc:
+                merged["agent_exceptions"] = agent_exc
+            return merged, {
+                "plan_source": "llm_sparse_patch_overlay",
+                "slots_state": slots_state,
+                "slides_updated": ov_stats.get("slides_updated", 0),
+                "notes_loaded": len(notes_map),
+                "notes_applied_from_md": notes_applied_md,
+            }
+
+        if slots_state != "valid" or slots_obj is None:
+            fallback = DeterministicDeckSynthesizer.build_blueprint(intake)
+            notes_applied = 0
+            for sl in fallback.get("slides") or []:
+                sno = int(sl.get("slide_number") or 0)
+                if sno in notes_map:
+                    sl["speaker_notes"] = notes_map[sno]
+                    notes_applied += 1
+            return fallback, {
+                "plan_source": f"deterministic_recovery_{slots_state}",
+                "slots_state": slots_state,
+                "notes_loaded": len(notes_map),
+                "notes_applied": notes_applied,
+            }
+
+        case = intake.get("case") or {}
+        paras: list[dict[str, Any]] = intake.get("paragraphs") or []
+        exhibits: list[dict[str, Any]] = intake.get("exhibits") or []
+        csv_tables: list[dict[str, Any]] = intake.get("csv_tables") or []
+        targets = intake.get("path_targets") or {}
+        cons = DeterministicDeckSynthesizer.parse_constraints(case, str(intake.get("task_text") or ""))
+        has_ablation_ev = bool(intake.get("has_ablation_evidence"))
+
+        para_by_id = {str(p["paragraph_id"]): p for p in paras if p.get("paragraph_id")}
+        body_paras = [p for p in paras if not str(p.get("section", "")).startswith("Table Data")] or paras
+        first_para = _first(body_paras) or _first(paras)
+
+        # Lookup exhibits by canonical token (e.g., "figure 1" -> exhibit dict)
+        ex_by_tok: dict[str, dict[str, Any]] = {}
+        for ex in exhibits:
+            eid = str(ex.get("exhibit_id") or "")
+            if eid:
+                ex_by_tok[eid.lower()] = ex
+                for tok in ExhibitValidator.canonical_tokens(eid):
+                    ex_by_tok[tok.lower()] = ex
+
+        first_csv = _first(csv_tables)
+        full_table_rows = DeterministicDeckSynthesizer.format_table_rows_full(first_csv["rows"]) if first_csv else []
+        chart_specs = DeterministicDeckSynthesizer.extract_homogeneous_charts(csv_tables)
+        used_chart_indices: set[int] = set()
+        corpus_norm = QuoteVerifier.normalize(corpus_raw) if corpus_raw.strip() else ""
+
+        raw_slides_in = [s for s in (slots_obj.get("slides") or []) if isinstance(s, dict)]
+        lang = str(slots_obj.get("language") or cons.language or "zh").strip().lower()
+        if lang not in {"zh", "en"}:
+            lang = cons.language
+
+        base_plan = DeterministicDeckSynthesizer.build_blueprint(intake)
+        base_by_no: dict[int, dict[str, Any]] = {
+            int(s.get("slide_number") or i): s
+            for i, s in enumerate(base_plan.get("slides") or [], start=1)
+            if isinstance(s, dict)
+        }
+
+        assembled_slides: list[SlideBlueprintItem] = []
+        table_attached = False
+        quotes_snapped = 0
+        notes_from_md = 0
+        notes_from_inline = 0
+
+        for idx, rs in enumerate(raw_slides_in[: cons.max_slides], start=1):
+            raw_no = rs.get("slide_no") if rs.get("slide_no") is not None else rs.get("slide_number", idx)
+            try:
+                src_no = int(raw_no)
+            except (TypeError, ValueError):
+                src_no = idx
+            base_sl = base_by_no.get(src_no) or base_by_no.get(idx) or {}
+            base_ex = base_sl.get("exhibit") if isinstance(base_sl.get("exhibit"), dict) else {}
+            base_pv = base_sl.get("provenance") if isinstance(base_sl.get("provenance"), dict) else {}
+
+            raw_role = str(rs.get("role") or base_sl.get("role") or ("cover" if idx == 1 else "evidence")).strip().lower()
+            is_explicit_table_role = raw_role in ("data_table", "table")
+            role = cls._ROLE_MAP.get(raw_role, "evidence")
+            if idx == 1:
+                role = "cover"
+            if role == "ablation" and not has_ablation_ev:
+                role = "evidence"
+
+            title = str(rs.get("title") or rs.get("action_title") or base_sl.get("action_title") or f"Slide {idx}").strip()[:96]
+            subtitle = str(rs.get("subtitle") or base_sl.get("subtitle") or (f"{cons.audience} · {cons.duration_minutes} 分钟口头汇报" if (role == "cover" and lang == "zh") else (f"{cons.audience} · {cons.duration_minutes} min" if role == "cover" else ""))).strip()[:120]
+            raw_bullets = rs.get("bullets") or rs.get("content_points") or base_sl.get("bullets") or []
+            bullets = [str(b).strip()[:180] for b in raw_bullets if isinstance(b, str) and str(b).strip()]
+            bullets = bullets[: (8 if role == "recap" else 4)]
+
+            # Resolve exhibit & inherit Turn-1 verified exhibit when omitted on matching role
+            raw_ex = rs.get("exhibit") if isinstance(rs.get("exhibit"), dict) else {}
+            ex_omitted = ("exhibit_id" not in rs) and ("exhibit" not in rs)
+            same_base_role = bool(base_sl) and (str(base_sl.get("role") or "") == role)
+            ex_id = str(rs.get("exhibit_id") or raw_ex.get("exhibit_id") or (base_ex.get("exhibit_id") if (ex_omitted and same_base_role) else "") or "").strip()
+            ex_cls = str(rs.get("evidence_class") or raw_ex.get("evidence_class") or (base_ex.get("evidence_class") if (ex_omitted and same_base_role) else "") or "").strip().lower()
+            img_file = str(rs.get("image_file") or raw_ex.get("image_file") or (base_ex.get("image_file") if same_base_role else "") or "").strip()
+            cap_sum = str(rs.get("caption_summary") or raw_ex.get("caption_summary") or (base_ex.get("caption_summary") if (ex_omitted and same_base_role) else "") or "").strip()
+
+            matched_ex: dict[str, Any] | None = None
+            if ex_id:
+                matched_ex = ex_by_tok.get(ex_id.lower())
+                if matched_ex is None:
+                    for tok in ExhibitValidator.canonical_tokens(ex_id):
+                        if tok.lower() in ex_by_tok:
+                            matched_ex = ex_by_tok[tok.lower()]
+                            break
+            if matched_ex is not None:
+                ex_id = str(matched_ex.get("exhibit_id") or ex_id)
+                truth_cls = str(matched_ex.get("evidence_class") or "")
+                if truth_cls == EvidenceClass.SCHEMATIC.value:
+                    ex_cls = EvidenceClass.SCHEMATIC.value
+                elif not ex_cls:
+                    ex_cls = truth_cls
+                if not img_file:
+                    img_file = str(matched_ex.get("image_file") or "")
+                if not cap_sum:
+                    cap_sum = QuoteVerifier.clip_verbatim_preserve_stats(str(matched_ex.get("caption") or ""), 115, 145)
+            elif ex_id and not ex_cls:
+                ex_cls = ExhibitValidator.classify(ex_id, f"{title} {' '.join(bullets)}").value
+
+            # Resolve paragraph provenance (inherit Turn-1 verified provenance if omitted)
+            raw_pv = rs.get("provenance") if isinstance(rs.get("provenance"), dict) else {}
+            raw_pids = rs.get("paragraph_ids") or raw_pv.get("paragraph_ids") or (base_pv.get("paragraph_ids") if same_base_role else []) or []
+            if isinstance(raw_pids, str):
+                raw_pids = [p.strip() for p in re.split(r"[,;\s]+", raw_pids) if p.strip()]
+            valid_pids = [str(p).strip() for p in raw_pids if str(p).strip() in para_by_id]
+            if not valid_pids and matched_ex and str(matched_ex.get("paragraph_id") or "") in para_by_id:
+                valid_pids = [str(matched_ex["paragraph_id"])]
+            if not valid_pids and first_para is not None:
+                valid_pids = [str(first_para["paragraph_id"])]
+
+            lead_para = para_by_id.get(valid_pids[0]) if valid_pids else first_para
+            if role == "method" and len(valid_pids) >= 2:
+                meth_cand = next(
+                    (
+                        para_by_id[p]
+                        for p in valid_pids
+                        if p in para_by_id and DeterministicDeckSynthesizer._METHOD_SEC_RX.search(str(para_by_id[p].get("section") or ""))
+                    ),
+                    None,
+                )
+                if meth_cand is not None:
+                    lead_para = meth_cand
+            sec_name = str(rs.get("section") or raw_pv.get("section") or (lead_para.get("section") if lead_para else "Overview"))
+            src_file = str(raw_pv.get("source_id") or (lead_para.get("source_id") if lead_para else ""))
+            pg_nums = sorted({int(para_by_id[p]["page"]) for p in valid_pids if p in para_by_id}) or [1]
+
+            # Verbatim quote verification + strict limitations-sentence guard (inherit Turn-1 quote if omitted)
+            raw_quote = str(rs.get("source_quote") or rs.get("quote") or raw_pv.get("source_quote") or (base_pv.get("source_quote") if same_base_role else "") or "").strip()
+            verified_quote = ""
+            if raw_quote and corpus_raw.strip():
+                ok_q, snapped, _ = QuoteVerifier.snap_to_corpus(raw_quote, corpus_raw, corpus_norm, threshold=0.86)
+                if ok_q:
+                    verified_quote = snapped or raw_quote
+                    if snapped and snapped != raw_quote:
+                        quotes_snapped += 1
+            if role == "limitations" and lead_para is not None:
+                lead_txt = str(lead_para.get("text") or "")
+                if (not verified_quote) or (
+                    DeterministicDeckSynthesizer._ABLATION_CUE_RX.search(verified_quote)
+                    and not DeterministicDeckSynthesizer._LIMIT_CUE_RX.search(verified_quote)
+                    and DeterministicDeckSynthesizer._LIMIT_CUE_RX.search(lead_txt)
+                ):
+                    verified_quote = DeterministicDeckSynthesizer._select_role_quote("limitations", lead_txt)
+                    quotes_snapped += 1
+            if not verified_quote and lead_para is not None:
+                verified_quote = DeterministicDeckSynthesizer._select_role_quote(role, str(lead_para.get("text") or ""))
+                quotes_snapped += 1
+
+            # Determine native CSV table vs native unit-homogeneous <c:chart> (inherit Turn-1 table attachment if omitted)
+            wants_table = bool(
+                rs.get("use_csv_table")
+                or is_explicit_table_role
+                or ex_cls == EvidenceClass.DATA_TABLE.value
+                or ("table" in ex_id.lower() and role != "cover")
+                or (("use_csv_table" not in rs) and same_base_role and bool(base_sl.get("table_rows")))
+            )
+            slide_table_rows: list[list[str]] = []
+            if wants_table and full_table_rows and not table_attached and role not in ("cover", "method", "limitations", "conclusion"):
+                slide_table_rows = full_table_rows
+                table_attached = True
+                bullets = bullets[:3]
+                if not ex_cls:
+                    ex_cls = EvidenceClass.DATA_TABLE.value
+
+            slide_chart_spec: dict[str, Any] | None = None
+            is_schematic_or_method = (role == "method") or (ex_cls == EvidenceClass.SCHEMATIC.value)
+            if (
+                not is_schematic_or_method
+                and not slide_table_rows
+                and not img_file
+                and role in ("evidence", "ablation")
+                and chart_specs
+            ):
+                req_col = str(rs.get("chart_column") or "").strip().lower()
+                chosen_ci: int | None = None
+                if req_col:
+                    for ci, cs in enumerate(chart_specs):
+                        if req_col in cs.title.lower() or req_col in cs.series_name.lower():
+                            chosen_ci = ci
+                            break
+                if chosen_ci is None:
+                    for ci in range(len(chart_specs)):
+                        if ci not in used_chart_indices:
+                            chosen_ci = ci
+                            break
+                if chosen_ci is not None:
+                    used_chart_indices.add(chosen_ci)
+                    slide_chart_spec = chart_specs[chosen_ci].as_dict()
+
+            # Speaker notes: external .md -> inline JSON -> Turn-1 verified notes -> synthesized fallback
+            note_txt = notes_map.get(src_no) or notes_map.get(idx) or ""
+            if note_txt:
+                notes_from_md += 1
+            else:
+                note_txt = str(rs.get("speaker_notes") or rs.get("notes") or "").strip()
+                if len(note_txt) >= 12:
+                    notes_from_inline += 1
+                elif same_base_role and str(base_sl.get("speaker_notes") or "").strip():
+                    note_txt = str(base_sl.get("speaker_notes") or "").strip()
+            for bad, good in cls._FORBIDDEN_NOTE_GLITCHES:
+                note_txt = note_txt.replace(bad, good)
+            if len(note_txt) < 12:
+                note_txt = DeterministicDeckSynthesizer._compose_speaker_notes(
+                    slide_no=idx,
+                    role="data_table" if slide_table_rows else role,
+                    section=sec_name,
+                    pids=valid_pids,
+                    source_id=src_file,
+                    page=pg_nums[0],
+                    exhibit_id=ex_id,
+                    evidence_class=ex_cls,
+                    lang=lang,
+                    key_metrics=ScientificFactExtractor.extract_metrics(f"{title} {' '.join(bullets)}"),
+                    duration_minutes=cons.duration_minutes,
+                )
+
+            cited_ex = [ex_id] if (ex_id and matched_ex is not None) else []
+            assembled_slides.append(
+                SlideBlueprintItem(
+                    slide_number=idx,
+                    role=role,
+                    action_title=title,
+                    subtitle=subtitle,
+                    bullets=bullets or [title],
+                    table_rows=slide_table_rows,
+                    chart_spec=slide_chart_spec,
+                    exhibit_id=ex_id,
+                    evidence_class=ex_cls,
+                    image_file=img_file,
+                    caption_summary=cap_sum,
+                    speaker_notes=note_txt,
+                    section=sec_name,
+                    pages=pg_nums,
+                    paragraph_ids=valid_pids,
+                    cited_exhibits=cited_ex,
+                    source_file=src_file,
+                    source_quote=verified_quote,
+                    author_supplied_notes=bool(note_txt),
+                )
+            )
+
+        # Guarantee 100% CSV table conservation even if LLM forgot use_csv_table flag
+        if full_table_rows and not table_attached and assembled_slides:
+            cand_tbl = next(
+                (s for s in assembled_slides if s.evidence_class == EvidenceClass.DATA_TABLE.value or "table" in s.exhibit_id.lower()),
+                None,
+            )
+            if cand_tbl is None:
+                ev_slides = [s for s in assembled_slides if s.role == "evidence"]
+                cand_tbl = ev_slides[-1] if ev_slides else assembled_slides[min(len(assembled_slides) - 1, 3)]
+            cand_tbl.table_rows = full_table_rows
+            cand_tbl.chart_spec = None
+            cand_tbl.bullets = cand_tbl.bullets[:3]
+            if not cand_tbl.evidence_class:
+                cand_tbl.evidence_class = EvidenceClass.DATA_TABLE.value
+
+        deck_title = str(slots_obj.get("deck_title") or (assembled_slides[0].action_title if assembled_slides else case.get("case_id") or "")).strip()[:96]
+        if assembled_slides and not assembled_slides[0].action_title:
+            assembled_slides[0].action_title = deck_title
+        deck_sub = str(slots_obj.get("subtitle") or (assembled_slides[0].subtitle if assembled_slides else "")).strip()[:120]
+        agent_summary = str(slots_obj.get("summary") or "").strip()[:360]
+        agent_uncertainties = cls._sanitize_structured_items(slots_obj.get("uncertainties") or slots_obj.get("unresolved_issues"))
+        agent_exceptions = cls._sanitize_structured_items(slots_obj.get("exceptions"))
+
+        plan = {
+            "case_id": str(case.get("case_id") or slots_obj.get("case_id") or "academic-case"),
+            "deck_title": deck_title,
+            "subtitle": deck_sub,
+            "audience": cons.audience,
+            "duration_minutes": cons.duration_minutes,
+            "language": lang,
+            "agent_summary": agent_summary,
+            "agent_uncertainties": agent_uncertainties,
+            "agent_exceptions": agent_exceptions,
+            "output_pptx_name": targets.get("pptx", "deck.pptx"),
+            "output_pdf_name": targets.get("pdf", "deck.pdf"),
+            "ghost_deck_arc": [s.action_title for s in assembled_slides],
+            "slides": [s.as_dict() for s in assembled_slides],
+        }
+        plan_src = (
+            "llm_single_json_refinement"
+            if (notes_from_inline > 0 and notes_from_md == 0)
+            else "llm_split_turn_slots_and_notes"
+        )
+        stats = {
+            "plan_source": plan_src,
+            "slots_state": "valid",
+            "slides_from_llm": len(assembled_slides),
+            "notes_loaded": len(notes_map),
+            "notes_applied_from_md": notes_from_md,
+            "notes_applied_inline": notes_from_inline,
+            "quotes_snapped": quotes_snapped,
+        }
+        return plan, stats

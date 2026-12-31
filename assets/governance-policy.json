@@ -1,5 +1,5 @@
 {
-  "policy_version": "3.0.0",
+  "policy_version": "4.5.0",
   "epistemic_invariants": [
     "ground_every_claim_in_source_paragraph_and_verbatim_quote",
     "never_truncate_mid_statistic_or_append_ellipsis_to_quotes",
@@ -22,9 +22,10 @@
   "result_size_caps_bytes": {
     "path_object_contract": 14500,
     "envelope_or_flat_contract": 18000,
-    "turn1_brief_md_max": 4500,
-    "turn3_agent_overlay_max": 2500,
-    "cli_stdout_max": 2048
+    "extract_brief_md_max": 7800,
+    "manuscript_chunk_max": 6000,
+    "step2_refinement_json_max": 10500,
+    "cli_stdout_max": 2560
   },
   "prohibited_output_artifacts": [
     "absolute_host_filesystem_paths",

@@ -752,18 +752,32 @@ class ContractRouter:
         cap = PATH_CONTRACT_CAP_BYTES if style == ContractStyle.PATH_OBJECT else ENVELOPE_CONTRACT_CAP_BYTES
         contract_keys = list(specs.keys())
 
-        # Reorder keys so ALL compact scalar/path/audit/render keys sit FIRST (chars 0..2,200),
-        # followed by the larger structured arrays (slide_outline, page_evidence_map) and anchor companions!
-        big_array_keys = {"slide_outline", "page_evidence_map", "evidence"}
-        compact_contract_keys = [
+        # Reorder keys in strict size-ascending tiers so ALL scalar, path, string, exception,
+        # uncertainty, compliance_checks, AND render_and_version_log keys start well inside chars 0..2,000!
+        heavy_container_keys = {"slide_outline", "page_evidence_map", "evidence", "content_map", "render_and_version_log"}
+        scalar_or_path_contract_keys = [
             k for k in contract_keys
-            if k not in big_array_keys
-            and not (isinstance(data.get(k), list) and len(data[k]) >= 3 and len(json.dumps(data[k], ensure_ascii=False, default=str)) > 500)
+            if k not in heavy_container_keys
+            and (
+                isinstance(data.get(k), (str, int, float, bool))
+                or (isinstance(data.get(k), dict) and data[k].get("type") == "path")
+                or (isinstance(data.get(k), list) and len(data[k]) == 0)
+            )
         ]
-        large_contract_keys = [k for k in contract_keys if k not in compact_contract_keys]
+        other_small_contract_keys = [
+            k for k in contract_keys
+            if k not in heavy_container_keys
+            and k not in scalar_or_path_contract_keys
+            and len(json.dumps(data.get(k), ensure_ascii=False, default=str)) <= 380
+        ]
+        large_contract_keys = [
+            k for k in contract_keys
+            if k not in scalar_or_path_contract_keys and k not in other_small_contract_keys
+        ]
 
         ordered: dict[str, Any] = {}
         priority_order = [
+            # Tier 1: Core scalars (~320 B)
             "case_id",
             "status",
             "deck_title",
@@ -773,6 +787,7 @@ class ContractRouter:
             "slide_count",
             "summary",
             "status_reason",
+            # Tier 2: Path & string contract deliverables (~240 B)
             "editable_deck",
             "rendered_pdf",
             "evidence_report",
@@ -785,12 +800,16 @@ class ContractRouter:
             "deck_pdf",
             "mapping_report",
             "slide_evidence_map",
-            "unmatched_issues",
-            *compact_contract_keys,
+            *scalar_or_path_contract_keys,
+            # Tier 3: Compact audit & exception keys (~500 B -> offset well under 1,600 B!)
             "exceptions",
+            "unmatched_issues",
             "uncertainties",
             "compliance_checks",
+            *other_small_contract_keys,
+            # Tier 4: Render/version log (key starts around offset ~1,200..1,600 B, safely < 2,500!)
             "render_and_version_log",
+            # Tier 5: Larger structured narrative/map containers & companion anchors
             "content_map",
             "slide_outline",
             "page_evidence_map",
@@ -824,10 +843,13 @@ class ContractRouter:
         if compact_len(data) <= cap:
             return data
 
-        # Stage 2: aggressively deduplicate companion `evidence` list BEFORE EVER touching page_evidence_map.quote!
+        # Stage 2: aggressively deduplicate companion `evidence` and `uncertainty` lists BEFORE EVER touching page_evidence_map.quote!
         if has_contract_evmap and "evidence" not in contract_keys and isinstance(data.get("evidence"), list):
             if len(data["evidence"]) > 1:
                 data["evidence"] = data["evidence"][:1]
+        if "uncertainty" not in contract_keys and isinstance(data.get("uncertainty"), list) and isinstance(data.get("uncertainties"), list):
+            if len(data["uncertainty"]) > 1:
+                data["uncertainty"] = data["uncertainty"][:1]
         if compact_len(data) <= cap:
             return data
 

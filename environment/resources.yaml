@@ -2,13 +2,13 @@
 # All paths are relative to the package root containing SKILL.md.
 skill:
   name: academic-deck-foundry
-  version: 3.0.0
+  version: 4.5.0
   entry: SKILL.md
   license: MIT
 
 runtime:
   python: ">=3.10"
-  notes: "Pure Python standard library suffices for Turn-1 deterministic synthesis, OOXML compilation (<p:ph>, <a:tbl>, unit-homogeneous <c:chart>), 3-layer template inspection, AABB geometry audit, SVG/PNG preview fallback, and minified contract serialization. Optional libraries are strictly guarded via try/except ImportError."
+  notes: "Pure Python standard library suffices for 3-step Turn-1 complete deck build (run-all), lossless single-JSON refinement (finalize --autofix), OOXML compilation (<p:ph>, <a:tbl>, unit-homogeneous <c:chart>), 3-layer template inspection with master/theme XML SHA-256, AABB geometry audit, SVG/PNG preview fallback, and minified contract serialization. Optional libraries are strictly guarded via try/except ImportError."
   optional_packages:
     - python-pptx
     - PyMuPDF
@@ -69,10 +69,14 @@ io:
     - run-review.md
     - verify-report.json
   work_files:
-    - brief.md
-    - evidence_ledger.txt
-    - turn1_blueprint.json
-    - agent_overlay.json
+    - pc7b_master_spec.json
+    - pc7b_brief.md
+    - pc7b_chunk_01.md
+    - pc7b_evidence_ledger.txt
+    - pc7b_slide_slots.json
+    - pc7b_speaker_notes.md
+    - pc7b_run_state.json
+    - pc7b_ocr_text.txt
 
 constraints:
   text_files_max: 50

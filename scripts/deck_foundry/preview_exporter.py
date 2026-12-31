@@ -383,22 +383,23 @@ class VisualPreviewExporter:
             # Draw wrapped bullets cleanly with pixel-accurate line breaks (ZERO overlap!)
             b_font = font_body_sm if is_wide_tbl else font_body
             b_max_w = 1100.0 if (is_wide_tbl or not has_right) else 544.0
-            b_max_y = 324 if is_wide_tbl else 556
-            y = 148
+            b_max_y = 356 if is_wide_tbl else 556
+            y = 146
             for b in (slide.get("bullets") or [])[: (3 if is_wide_tbl else 4)]:
-                wrapped = cls._wrap_text_px(draw, str(b), b_font, b_max_w, max_lines=(2 if is_wide_tbl else 3))
-                if y + len(wrapped) * (22 if is_wide_tbl else 26) > b_max_y:
+                wrapped = cls._wrap_text_px(draw, str(b), b_font, b_max_w, max_lines=(3 if is_wide_tbl else 3))
+                if y + len(wrapped) * (21 if is_wide_tbl else 26) > b_max_y:
                     break
-                draw.ellipse([(68, y + 7), (76, y + 15)], fill=(29, 78, 216))
+                draw.ellipse([(68, y + 6), (76, y + 14)], fill=(29, 78, 216))
                 for wl in wrapped:
                     draw.text((90, y), wl, fill=(30, 41, 59), font=b_font)
-                    y += 22 if is_wide_tbl else 26
-                y += 10 if is_wide_tbl else 16
+                    y += 21 if is_wide_tbl else 26
+                y += 8 if is_wide_tbl else 16
 
-            # Draw full-width stacked table (100% CSV columns conserved, zero horizontal text collision!)
+            # Draw full-width stacked table (100% CSV columns conserved, zero horizontal/vertical collision!)
             if table_rows:
                 ncols = max((len(r) for r in table_rows), default=1)
-                tx0, ty0, tw, max_th = (64, 340, 1152, 286) if is_wide_tbl else (654, 152, 562, 468)
+                wide_ty0 = max(318, min(376, y + 10))
+                tx0, ty0, tw, max_th = (64, wide_ty0, 1152, max(230, 636 - wide_ty0)) if is_wide_tbl else (654, 152, 562, 468)
                 col_ws = cls._proportional_col_widths(table_rows, tw, min_col_w=(82 if is_wide_tbl else 64))
                 tbl_sz = 11 if ncols >= 7 else (12 if ncols >= 5 else 13)
                 f_tbl = load_font(tbl_sz)
@@ -794,7 +795,7 @@ class CompanionArtifactWriter:
                 "has_notes": bool(str(sl.get("speaker_notes") or "").strip()),
             })
         payload = {
-            "artifact_version": "3.0.0",
+            "artifact_version": "4.0.0",
             "case_id": case.get("case_id", ""),
             "deck_file": pptx_rec,
             "page_count": len(pages_out),

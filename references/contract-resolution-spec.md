@@ -8,7 +8,7 @@
 2. **扁平描述型（`flat_descriptor`）**：键值映射为自然语言字段说明，如 `{"slide_outline": "...", "page_evidence_map": "..."}`。序列化器严格控制在 `<= 18,000 B`，完整保留逐页结构与逐字短引。
 3. **清单信封型（`envelope`）**：字段列表 `[{"name": "...", "description": "..."}]` 或混合字典结构，同样压控在 `<= 18,000 B`。
 
-若代理误将字段嵌套在 `result["output_contract"]` 子对象中，`scripts/foundry_cli.py --autofix` 会自动将其无损提升至 JSON 根级。
+`/skills/weekly-skill/scripts/foundry_cli.py`（`run-all` 与 `finalize --autofix`）统一将全部 `output_contract` 字段提升至 JSON 根级，并将全部紧凑标量/路径/审计/渲染根键前置在字符 `0..2,500` 内。
 
 ## 2. 优先级敏感的语义路由规则
 
